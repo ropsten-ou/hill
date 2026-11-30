@@ -42,7 +42,12 @@ def into_hill(args: list[str], choice: str | None = None) -> None:
     already, it isn't in a terminal, hill-ops isn't installed, or PALACE_NO_HILL
     is set; and start hill-ops again, in the same instance, each time palace
     asks to restart it all. `choice` ("resume" or "new") says which
-    instance to start in."""
+    instance to start in. From a live checkout each restart of it all takes
+    the newest checkout, and one that fails at start gives way to the one
+    that ran before it, as palace-loop does for palace (restart.run_proven);
+    not the first run, which may end at once by your hand (a `--resume`
+    list left). hill-ops and all in it hear which checkout it runs from
+    (restart.OPS)."""
     if os.environ.get("HILL_SOCKET"):
         if (note := os.environ.get(AGAIN)) and (instance := os.environ.get("HILL_INSTANCE")):
             try:
@@ -58,16 +63,28 @@ def into_hill(args: list[str], choice: str | None = None) -> None:
         import subprocess
         import tempfile
 
-        from .restart import RESTART_ALL
+        from . import restart
 
         handle, name = tempfile.mkstemp(prefix="palace-instance-")
         os.close(handle)
         env = os.environ | {AGAIN: name}
         flags = [f"--{choice}"] if choice else []
+
+        ran = [sys.executable]
+
+        def run(python: str, why: str | None) -> int:
+            ran[0] = python
+            told = {restart.OPS: str(restart.live_dir(python) or "")} | ({restart.FELL_BACK: why} if why else {})
+            loop = [str(Path(python).with_name("palace")), "_loop"]
+            return subprocess.call([python, "-m", "hill_ops", *flags, "--", *loop, *args], env=env | told)
+
         try:
-            while (status := subprocess.call([*HILL_OPS, *flags, "--", *LOOP, *args], env=env)) == RESTART_ALL:
+            status = run(sys.executable, None)
+            while status == restart.RESTART_ALL:
                 instance = Path(name).read_text().strip()
                 flags = ["--as", instance] if instance else []
+                before = ran[0] if Path(ran[0]).is_file() else None
+                status = restart.run_proven("hill-ops", restart.live_python(), run, before, record=False)
         finally:
             Path(name).unlink(missing_ok=True)
         sys.exit(status)
@@ -79,9 +96,10 @@ def _hill_installed() -> bool:
     return importlib.util.find_spec("hill_ops") is not None
 
 
-def _report_to_hill(errors: list[str]) -> None:
+def _report_to_hill(errors: list[str], wait: float = 0.0) -> None:
     """Tell hill-ops's event log what went wrong in the sync. It runs once
-    palace has left hill-ops's channel, so palace says hello again to do so."""
+    palace has left hill-ops's channel, so palace says hello again to do so;
+    `wait` seconds for a strip that is starting."""
     import asyncio
 
     from hill_client import SOCKET, connect, line
@@ -90,7 +108,7 @@ def _report_to_hill(errors: list[str]) -> None:
         return
 
     async def tell() -> None:
-        _, writer = await connect(path, wait=0)
+        _, writer = await connect(path, wait=wait)
         writer.write(line("hello", app="palace") + b"".join(line("error", what=what) for what in errors))
         await writer.drain()
         writer.close()

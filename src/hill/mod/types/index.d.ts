@@ -9,6 +9,6 @@ export type Item = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'hill': { item: Item | null; desk: string | null }
+    'hill': { item: Item | null; desk: string | null; changes: boolean; ahead: boolean; picking: boolean }
   }
 }

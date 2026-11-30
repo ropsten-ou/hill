@@ -1,0 +1,67 @@
+#!/bin/sh
+# Prints the live checkout palace runs from (work/143): a folder holding
+# hill and hill-ops, each a detached git worktree at its repo's HEAD, with
+# hill's .venv synced, under ~/.local/share/hill/live/<hill8>-<ops8>. It
+# makes it the first time, once per pair of commits, and never changes it
+# after, so a pane still running an older one never loads two versions.
+# A session's uncommitted edit in hill's tree never reaches it.
+#
+# hill's tree is $PALACE_TREE, else the checkout this script is in;
+# hill-ops's is beside it. It imports nothing of hill, so a broken tree
+# can't break it. On failure it prints nothing and exits non-zero.
+#
+# It also prunes: all but the newest 3 checkouts go, never the one
+# `current` names (the last one palace ran from, restart.py `prove`) or one
+# a process still runs from.
+set -u
+tree=${PALACE_TREE:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}
+ops=$(cd "$tree/../hill-ops" 2>/dev/null && pwd) || { echo "live: no hill-ops beside $tree" >&2; exit 1; }
+base=${XDG_DATA_HOME:-$HOME/.local/share}/hill/live
+h=$(git -C "$tree" rev-parse HEAD) && o=$(git -C "$ops" rev-parse HEAD) || exit 1
+dir="$base/$(echo "$h" | cut -c1-8)-$(echo "$o" | cut -c1-8)"
+[ -f "$dir/ready" ] && { echo "$dir"; exit 0; }
+
+uv=$(command -v uv) || for uv in "$HOME/.local/bin/uv" /opt/homebrew/bin/uv; do
+    [ -x "$uv" ] && break
+done
+mkdir -p "$base" || exit 1
+# One maker at a time: the lock is a folder, made atomically.
+lock="$dir.lock"
+tries=0
+until mkdir "$lock" 2>/dev/null; do
+    tries=$((tries + 1))
+    [ "$tries" -gt 120 ] && { echo "live: $lock held for 2 minutes" >&2; exit 1; }
+    sleep 1
+    [ -f "$dir/ready" ] && { echo "$dir"; exit 0; }
+done
+trap 'rmdir "$lock" 2>/dev/null' EXIT
+if [ ! -f "$dir/ready" ]; then
+    # A half-made one, from a maker that died: start it again.
+    [ -d "$dir" ] && { git -C "$tree" worktree remove --force "$dir/hill" 2>/dev/null
+                       git -C "$ops" worktree remove --force "$dir/hill-ops" 2>/dev/null
+                       rm -rf "$dir"; }
+    git -C "$tree" worktree prune && git -C "$ops" worktree prune &&
+    git -C "$tree" worktree add --detach -q "$dir/hill" "$h" &&
+    git -C "$ops" worktree add --detach -q "$dir/hill-ops" "$o" &&
+    unset VIRTUAL_ENV &&
+    "$uv" sync --project "$dir/hill" --frozen --inexact --quiet --no-dev &&
+    echo "$h $o" > "$dir/commits" &&
+    touch "$dir/ready" || { echo "live: making $dir failed" >&2; exit 1; }
+fi
+
+# Prune: keep the newest 3, `current`'s and any a process runs from.
+keep=$(readlink "$base/current" 2>/dev/null)
+running=$(ps -axo command= 2>/dev/null)
+n=0
+for old in $(ls -1t "$base" | grep -E '^[0-9a-f]{8}-[0-9a-f]{8}$'); do
+    n=$((n + 1))
+    [ "$n" -le 3 ] && continue
+    [ "$base/$old" = "$keep" ] || [ "$old" = "$keep" ] && continue
+    # Not a pipe into grep -q, which leaves once it has found it: printf then
+    # says "write error: Broken pipe", in the pane that starts (work/148).
+    case "$running" in *"$base/$old/"*) continue ;; esac
+    git -C "$tree" worktree remove --force "$base/$old/hill" 2>/dev/null
+    git -C "$ops" worktree remove --force "$base/$old/hill-ops" 2>/dev/null
+    rm -rf "${base:?}/$old"
+done
+echo "$dir"

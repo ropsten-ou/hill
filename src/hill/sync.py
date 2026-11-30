@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 import subprocess
+import time
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
+from typing import NamedTuple
 
 # What palace commits: notes, documents, diagrams and schema files. Code,
 # data, images and build output stay out of its commits.
@@ -78,19 +81,82 @@ def unpushed(vault: Path) -> list[str]:
     return log.stdout.splitlines()
 
 
-def done_states(paths: list[Path], roots: dict[Path, Path | None] | None = None) -> dict[Path, str]:
-    """How far done work items (their files, `paths`) have got in git:
-    "to commit" while the file has changes not committed, "to push" while
-    a commit to it isn't pushed, else "done" (also outside git, or on a
-    branch with no remote). `roots` caches each folder's repository."""
-    roots = {} if roots is None else roots
+class Commit(NamedTuple):
+    """A commit not pushed yet, as to_push gives it: its short SHA, its
+    subject, and the work items that made it (`by`), as their files, but
+    for the one it is listed for."""
+
+    sha: str
+    subject: str
+    by: tuple[Path, ...]
+
+
+# A work item's file, as app's WORK_ITEM finds it, with its number.
+_ITEM_FILE = re.compile(r"(?:^|/)work/(\d+)-[^/]+(?<!-sample)\.md$")
+
+
+def _makers(subject: str, items: list[str]) -> list[str]:
+    """Which of a commit's work item files (`items`) made it: the first
+    whose number its subject names (*work/008 waiting: …*, *Work item 064
+    …*), else all of them, since a session writes its own item back in its
+    commits."""
+    numbers = {_ITEM_FILE.search(item).group(1): item for item in items}
+    for word in re.findall(r"\b\d+\b", subject):
+        if word in numbers:
+            return [numbers[word]]
+    return items
+
+
+def _by_repo(paths: list[Path], roots: dict[Path, Path | None]) -> dict[Path | None, list[Path]]:
     by_repo: dict[Path | None, list[Path]] = {}
     for path in paths:
         if path.parent not in roots:
             roots[path.parent] = repo_root(path.parent)
         by_repo.setdefault(roots[path.parent], []).append(path)
+    return by_repo
+
+
+def to_push(paths: list[Path], roots: dict[Path, Path | None] | None = None) -> dict[Path, list[Commit]]:
+    """The commits not pushed yet to each file in `paths` that has some,
+    newest first, each with the work items that made it, but that file's
+    own (Commit): so a done item kept "to push" by another item's commit
+    can say whose. None outside git, or on a branch with no remote.
+    `roots` caches each folder's repository, as for done_states."""
+    roots = {} if roots is None else roots
+    pushes: dict[Path, list[Commit]] = {}
+    for root, items in _by_repo(paths, roots).items():
+        if root is None:
+            continue
+        top = root.resolve()
+        rel = {path.resolve().relative_to(top).as_posix(): path for path in items}
+        # --full-diff lists every file of a commit that touches one of them.
+        log = _git(root, "log", "--full-diff", "--name-only", "--format=%x00%h %s", "@{upstream}..HEAD",
+                   "--", *rel, timeout=10)
+        if log is None or log.returncode != 0:
+            continue
+        for entry in log.stdout.split("\0")[1:]:
+            head, _, names = entry.partition("\n")
+            sha, _, subject = head.partition(" ")
+            files = [name for name in names.splitlines() if name]
+            makers = _makers(subject, [name for name in files if _ITEM_FILE.search(name)])
+            for name in files:
+                if name in rel:
+                    by = tuple(top / maker for maker in makers if maker != name)
+                    pushes.setdefault(rel[name], []).append(Commit(sha, subject, by))
+    return pushes
+
+
+def done_states(paths: list[Path], roots: dict[Path, Path | None] | None = None,
+                pushes: dict[Path, list[Commit]] | None = None) -> dict[Path, str]:
+    """How far done work items (their files, `paths`) have got in git:
+    "to commit" while the file has changes not committed, "to push" while
+    a commit to it isn't pushed, else "done" (also outside git, or on a
+    branch with no remote). `roots` caches each folder's repository;
+    `pushes`, to_push's answer for the same paths, saves looking again."""
+    roots = {} if roots is None else roots
+    pushes = to_push(paths, roots) if pushes is None else pushes
     states: dict[Path, str] = {}
-    for root, items in by_repo.items():
+    for root, items in _by_repo(paths, roots).items():
         if root is None:
             states.update(dict.fromkeys(items, "done"))
             continue
@@ -98,16 +164,73 @@ def done_states(paths: list[Path], roots: dict[Path, Path | None] | None = None)
         rel = {path: path.resolve().relative_to(top).as_posix() for path in items}
         status = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", *rel.values(), timeout=10)
         dirty = {entry[3:] for entry in status.stdout.split("\0") if len(entry) > 3} if status and status.returncode == 0 else set()
-        log = _git(root, "log", "--name-only", "--format=", "@{upstream}..HEAD", "--", *rel.values(), timeout=10)
-        ahead = set(log.stdout.splitlines()) if log and log.returncode == 0 else set()
         for path, name in rel.items():
-            states[path] = "to commit" if name in dirty else "to push" if name in ahead else "done"
+            states[path] = "to commit" if name in dirty else "to push" if pushes.get(path) else "done"
     return states
+
+
+# A git folder changed this recently (in ns) may change again within its
+# modification time's grain (a second on HFS+), so git_stamp doesn't vouch
+# for it.
+_FRESH_NS = 2_000_000_000
+
+
+def _git_folders(root: Path) -> tuple[Path, Path] | None:
+    """A repository's git folder and the one its refs are in, which differ
+    in a worktree; None if neither can be found."""
+    git = root / ".git"
+    try:
+        if git.is_file():  # a worktree or a submodule: "gitdir: <path>"
+            text = git.read_text().strip()
+            if not text.startswith("gitdir:"):
+                return None
+            git = root / text.removeprefix("gitdir:").strip()
+        common = git
+        if (git / "commondir").is_file():
+            common = git / (git / "commondir").read_text().strip()
+    except OSError:
+        return None
+    return git, common
+
+
+def git_stamp(root: Path) -> tuple | None:
+    """What a repository's git state looks like, without running git: the
+    modification times of its git folder and of the folders under its
+    refs. git replaces the index, HEAD, packed-refs and each ref through a
+    lock file it renames, so a commit, an add, a push or a fetch changes
+    one of them. While it stays the same and the files don't change, so
+    do done_states and last_commits. None when it can't tell, or a folder
+    changed too recently to vouch for (_FRESH_NS)."""
+    folders = _git_folders(root)
+    if folders is None:
+        return None
+    git, common = folders
+    paths = [git, git / "index", git / "HEAD", common]
+    for top in (common / "refs", common / "reftable"):
+        paths += [folder for folder, _, _ in os.walk(top)]
+    try:
+        found = tuple((str(path), os.stat(path).st_mtime_ns) for path in paths)
+    except OSError:
+        return None
+    if any(time.time_ns() - mtime < _FRESH_NS for _, mtime in found):
+        return None
+    return found
 
 
 def last_commits(paths: list[Path], roots: dict[Path, Path | None] | None = None) -> dict[Path, date]:
     """The day of the last commit to each file in `paths`, for those in git
     with one. `roots` caches each folder's repository, as for done_states."""
+    return {path: date.fromisoformat(day) for path, day in _last_logs(paths, roots, "%cs").items()}
+
+
+def last_commit_times(paths: list[Path], roots: dict[Path, Path | None] | None = None) -> dict[Path, float]:
+    """As last_commits, the time of each one, as a timestamp: one git log
+    per repository, where last_commit_at runs one per file."""
+    return {path: float(at) for path, at in _last_logs(paths, roots, "%ct").items()}
+
+
+def _last_logs(paths: list[Path], roots: dict[Path, Path | None] | None, field: str) -> dict[Path, str]:
+    """The last commit to each file in `paths` as git log's `field` says it."""
     roots = {} if roots is None else roots
     by_repo: dict[Path, list[Path]] = {}
     for path in paths:
@@ -115,20 +238,20 @@ def last_commits(paths: list[Path], roots: dict[Path, Path | None] | None = None
             roots[path.parent] = repo_root(path.parent)
         if (root := roots[path.parent]) is not None:
             by_repo.setdefault(root, []).append(path)
-    days: dict[Path, date] = {}
+    found: dict[Path, str] = {}
     for root, items in by_repo.items():
         top = root.resolve()
         by_name = {path.resolve().relative_to(top).as_posix(): path for path in items}
-        log = _git(root, "log", "--format=%x00%cs", "--name-only", "--", *by_name, timeout=10)
+        log = _git(root, "log", f"--format=%x00{field}", "--name-only", "--", *by_name, timeout=10)
         if log is None or log.returncode != 0:
             continue
-        day = None
+        said = None
         for line in log.stdout.splitlines():
             if line.startswith("\0"):
-                day = date.fromisoformat(line[1:])
-            elif line in by_name and by_name[line] not in days and day is not None:
-                days[by_name[line]] = day  # newest first: the first is the last
-    return days
+                said = line[1:]
+            elif line in by_name and by_name[line] not in found and said is not None:
+                found[by_name[line]] = said  # newest first: the first is the last
+    return found
 
 
 def last_commit_at(path: Path) -> float | None:

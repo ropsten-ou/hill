@@ -1,6 +1,6 @@
 [project]
 name = "hill"
-version = "0.2.0"
+version = "0.2.1"
 description = "A notes screen for a Markdown vault, with micro for editing, run above the strip of hill-ops for its settings"
 authors = [
     { name = "Pierre Baume" }
@@ -12,7 +12,7 @@ dependencies = [
     "hill-mdvault>=0.1,<0.2",
     "keyline>=0.1,<0.2",
     "settings-panel>=0.1,<0.2",
-    "hill-client>=0.1.1,<0.2",
+    "hill-client>=0.1.2,<0.2",
 ]
 
 # On PyPI palace is hill, and so is its command (work item 015 in hill-ops);
@@ -30,6 +30,9 @@ build-backend = "uv_build"
 module-name = "hill"
 
 [dependency-groups]
+audit = [
+    "time-machine>=3.6.0",
+]
 dev = [
     "pytest>=8.4.2",
 ]

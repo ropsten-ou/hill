@@ -12,9 +12,9 @@ palace · applies right away.
 
 - **Sort by** (`list.notes.sort`): Order of the notes list. Choices: `title`, `modified`. Default: `title`.
 - **Map starts at** (`list.notes.map_start`): Where m opens the links map: the home note (Home, Root, Index or Start here) or the selected note. Choices: `home` (home note), `current` (selected note). Default: `home`.
-- **Hide done items** (`list.notes.hide_done`): Hide work items all done (violet) or dropped: at once, or once done that long, from their since: date (else their last commit). A search or w shows them. Choices: `never`, `now` (at once), `day` (after a day), `week` (after a week), `month` (after a month). Default: `never`.
+- **Hide done items** (`list.notes.hide_done`): Hide work items all done (violet) or dropped: at once, or once done that long, from their since: date (else their last commit). The top line counts them; a click there, :status hidden or a search shows them. Choices: `never`, `now` (at once), `day` (after a day), `week` (after a week), `month` (after a month). Default: `never`.
 - **Zoom on** (`list.notes.zoom_on`): How many of the last projects you selected notes in during this hill-ops session z zooms the list on; projects that count as one, such as zinc-mcp and zinc-desk, take one. Choices: `1`, `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9`, `10`. Default: `3`.
-- **Zoom style** (`list.notes.zoom_style`): What z does: show only the last projects, or put them at the top, most recent first, above a line and the rest of the list. Choices: `only` (only them), `top` (at the top). Default: `only`.
+- **Zoom style** (`list.notes.zoom_style`): What z does: show only the projects zoomed on, or put them at the top, by name as the rest are, above a line and the rest of the list. Choices: `only` (only them), `top` (at the top). Default: `only`.
 
 ### Calendar
 
@@ -28,6 +28,7 @@ palace · applies right away.
 palace · applies right away.
 
 - **Preview** (`preview.notes.preview`): Show the selected note beside the list; inside hill-ops, in a pane of its own, as wide as Layout's widths leave it. Choices: `false` (off), `true` (on). Default: `true`.
+- **Frontmatter** (`preview.notes.frontmatter`): Show the selected note's frontmatter (status:, since:, next: …) as written, in a pane above the note, up to 10 lines; a note without any shows none. :frontmatter flips it. Choices: `false` (off), `true` (on). Default: `false`.
 
 ### Sync
 
@@ -41,7 +42,11 @@ palace · applies when you quit.
 palace · applies right away.
 
 - **Theme** (`palace.theme`): palace's colours. Choices: Textual's themes. Default: `textual-dark`.
+- **Hints** (`palace.hints`): After a command typed at : or a click where a key does the same, a line naming the key (Also z: zoom on the ticked projects), at the 1st, 3rd and 10th time for each action, and never once you have taken the key twice for it. Choices: `false` (off), `true` (on). Default: `true`.
 - **Park idle sessions after** (`palace.claude.park_after`): How long a session on a waiting item, or on a project, stays idle before palace parks it: its claude stops, its session stays, and selecting it again carries it on. Sessions on ready and running items park at once, once written back. 50 minutes is the prompt cache's hour, less a margin. Choices: `0` (never), `15` (15 minutes), `30` (30 minutes), `50` (50 minutes), `120` (2 hours). Default: `50`.
+- **Restart when idle after** (`palace.restart.idle_after`): With a restart pending, how long no key or click reaches the window, and no session is at work, before palace restarts onto the new code by itself. It says so on its top line for a minute first, and any key or click keeps it until the next commit. Choices: `0` (never), `5` (5 minutes), `10` (10 minutes), `30` (30 minutes), `60` (1 hour). Default: `10`.
+- **Goes at once** (`palace.claude.goes_at_once`): How many of the sessions :go starts answer at once: the rest wait in order, each started when one of them finishes its turn. They start one at a time either way. Choices: `1`, `2`, `3`, `4`. Default: `2`.
+- **Pause asks after** (`palace.claude.pause_asks_after`): How long :pause waits for the sessions still at work before it asks whether to stop them, and again each time you say to wait. It never stops one unasked. Choices: `0` (never), `10` (10 minutes), `30` (30 minutes), `60` (1 hour), `120` (2 hours). Default: `30`.
 
 ## Commands
 
@@ -51,22 +56,27 @@ Typed after `:` on the panel's line, or reached by the keys after them in the ke
 - `:rename [TITLE]`: rename the selected note (links to it aren't updated).
 - `:edit`: open the selected note in micro.
 - `:search [TEXT]`: show only notes whose titles contain TEXT; no TEXT shows all.
-- `:status [STATUS]` (`Space f …`): show only work items in progress, or with STATUS (a status or a mark). Choices: `open`, `ready`, `waiting`, `running`, `doing`, `done`, `dropped`, `due`, `dead`, `decide`.
+- `:status [STATUS]` (`Space f …`): show only work items in progress, or with STATUS (a status or a mark; hidden: the done items the list hides). Choices: `open`, `ready`, `waiting`, `running`, `doing`, `done`, `dropped`, `due`, `go`, `dead`, `after`, `decide`, `veto`, `parked`, `hidden`.
 - `:select ITEM`: select a note: its path in the folder, or a work item as PROJECT NNN.
 - `:set-status STATUS [ITEM]` (`Space t …`): set the selected work item's status, or ITEM's, with since: today. Choices: `open`, `ready`, `doing`, `waiting`, `running`, `done`, `dropped`.
 - `:work [ITEM]` (`Space w`): the selected work item's session in Claude's pane, or ITEM's: Claude starts on it.
+- `:go [ITEM|all]` (`Space g …`): give the selected work item its go, or ITEM's, when it's your turn (due or go); all: every one homed on this machine, and the sessions parked here on items doing, in the ticked projects when some are, once you say yes. On the runner's machine a ready item gets go: today and the runner takes it; else it turns doing and its session starts here. Choices: `all`.
+- `:resume all` (`Space g r`): bring back the sessions a crash or hill-ops's end cut off (!), once you say yes, one at a time as :go all starts its sessions; each first checks what its turn left. Choices: `all`.
 - `:sync` (`Space s s`): run the folder's sync script with --pull: what's out of step, pulled, and the work items scanned.
 - `:scan` (`Space s c`): run the folder's scan script: which waits are over, which jobs died.
 - `:map`: the links map, or back to the list.
 - `:home`: the map from the home note.
 - `:here`: the map from the selected note.
-- `:zoom` (`Space v z`): only the last projects worked on, or them at the top (List → Zoom style), and back.
+- `:zoom` (`Space v z`): only the ticked projects and those with a session, or them at the top (List → Zoom style), and back; with none ticked, the last ones worked on.
+- `:tick [PROJECT]`: tick the project under the cursor, or PROJECT, into the zoom, or out of it.
 - `:calendar`: hide or show the calendar.
 - `:preview`: hide or show the preview.
+- `:frontmatter` (`Space v f`): hide or show the note's frontmatter above it in the preview (Preview → Frontmatter).
 - `:full`: the preview at full width, and back.
 - `:settings [GROUP]`: the settings, on GROUP. Choices: `list`, `calendar`, `preview`, `sync`, `palace`.
 - `:shell`: your shell, in the folder.
 - `:restart [all]` (`Space r …`): restart the panes whose code changed, each once it's idle; all: hill-ops and everything in it. Choices: `all`.
+- `:pause [this]` (`Space p`): wait for Claude's sessions, have each write its item back, park them and quit; the next start shows them to carry on. Again: stop pausing. this: the selected note's session alone, and palace stays up. Choices: `this`.
 - `:quit`: quit palace; changed notes are committed and pushed.
 
 ## Keys
@@ -90,11 +100,12 @@ Typed after `:` on the panel's line, or reached by the keys after them in the ke
 - `r`: rename the note (links to it aren't updated)
 - `/`: search titles; Esc shows all notes again
 - `w`: only work items in progress, and back; Esc shows all notes again
-- `z`: zoom on the last projects worked on (List → Zoom on), those that count as one together; z again shows the whole list
+- `z`: zoom on the ticked projects and those with a session; with none ticked, tick the last ones worked on (List → Zoom on) first; z again shows the whole list
+- `t`: tick the project under the cursor into the zoom, or out of it, with those that count as one
 - `m`: the links map
 - `g`: the map from the selected note
 - `h`: the map from the home note
-- `click`: select, and open or close a folder, as Ret does
+- `click`: select, and open or close a folder, as Ret does; on a project's box, tick it (t)
 
 ### Map
 
@@ -108,20 +119,36 @@ Typed after `:` on the panel's line, or reached by the keys after them in the ke
 
 ### Work items
 
-- `● open`: pink: soon ready, still without a plan
-- `● ready`: red: waits for your go
-- `● waiting`: orange: waits for your answer
-- `● running`: yellow: waits for something to finish
-- `● to commit`: green: done, not committed
-- `● to push`: blue: committed, not pushed
-- `● done`: violet: all done
-- `● sample`: grey: a sample, work/NNN-name-sample.md, made up to show the pattern; counted nowhere
-- `⏳`: after the mark: its wait is over (./scan)
-- `🤍`: after the mark: the job it waits on died (./scan)
-- `❓N`: after the mark: N decisions wait on you, in its Before section
-- `✦`: Claude's pane has a session on it; ✦ asks: Claude asks you something there
-- `✦ (white)`: on a project's README, else its folder: Claude's pane has a session on the project
-- `12m`: at the right: how long that session has been idle, or asking
+- `○ open`: pink, empty: soon ready, still without a plan
+- `▶ ready`: red: waits for your go
+- `□ waiting`: orange: waits on you, another item, a day or an event (⌛ says which)
+- `◐ running`: yellow, half way: waits for something to finish
+- `✚ to commit`: green: done, not committed
+- `↑ to push`: blue: committed, not pushed
+- `✓ done`: violet: all done
+- `◌ sample`: grey, with sample at the right: a sample, work/NNN-name-sample.md, made up to show the pattern; counted nowhere
+- `🕳️ title`: dropped: not on the way to done, so no colour of the rainbow
+- `*□ title`: before the title: the * of a session on it, then its status's glyph, in its colour
+- `*`: bold, Claude's pane has a session on it; orange: Claude asks you something there; on a folder: on a line inside it that's hidden or closed
+- `* (white)`: on the note a session on the project was started on, else its README, else its folder: Claude's pane has a session on the project
+- `=`: bold, in the *'s place: its session is parked (:pause, :restart all, or it ended with a next: to do); selecting it carries it on; it goes once its item is done or dropped and pushed
+- `!`: bold, in the *'s place: a crash or hill-ops's end cut its session off; selecting it carries it on; it goes once its item is done or dropped and pushed
+- `&`: bold, in the *'s place: the item's session: is live on this machine in a Claude palace didn't start (a desk session, a terminal's); dim while idle; a go is refused and its pane offers no session; on a folder: on a line inside it that's hidden or closed
+- `12m 2❓ 049⌛`: at the right border, each number left of its symbol, the hourglass last:
+- `12m`: how long that session has been idle, or asking
+- `N❓`: N decisions wait on you, in its Before section; none while ./scan says they're timed or parked
+- `⌛`: what it waits on, not over yet: a day (10-20⌛), an item (049⌛, …⌛ in another project), a count and its target (1/50⌛), or an event (⌛) (./scan)
+- `due⏳`: your turn: its wait is over, or something stopped that wants you; a click opens its session, and says why (./scan)
+- `go`: ready, and waiting for your go; a click opens its session, and says why; :go gives the go (./scan)
+- `decide N❓`: your turn: N open Decides in Before wait for your answer, in the ready red; a click opens its session (./scan)
+- `veto 15:45⌛`: its timed Decide is picked for you at that time, unless you rule or hold it first; a click opens its session (./scan)
+- `pick⏳`: dim: a timed Decide is due, the runner's next pass ticks it, nothing for you (./scan)
+- `parked`: dim: its project is in maintenance, so it waits on nobody, its Decides included (./scan)
+- `run⏳`: dim: the runner takes it at its next pass, nothing for you (./scan)
+- `check⏳`: dim: ./checks reads it at the next sync, nothing for you (./scan)
+- `loop⏳`: dim: its loop takes it at the next firing of its timer, nothing for you (./scan)
+- `🤍`: the job it waits on died (./scan); a click shows why, from its host, and start again
+- `← 008`: a done item kept blue by the commits of another, none of them its own; the preview names the commits
 - `⚠`: on a project's folder: the folder's sync couldn't fetch or pull its repo
 
 ### Calendar
@@ -144,6 +171,11 @@ Typed after `:` on the panel's line, or reached by the keys after them in the ke
 
 - `Ret`: start Claude Code on the note's session, with what you typed as your first question; from then on, Claude Code's own keys
 - `Ctrl-d`: before Claude starts: close the pane
+
+### Overview
+
+- `Ret or click`: in hill-ops's Overview: select the line's item; one that's your turn shows its session and says why, the focus staying in the panel
+- `◆ replica`: replica's unread wake reports: picking it, or a line under it, marks them read
 
 ### palace
 

@@ -9,9 +9,11 @@ def outside_hill(monkeypatch):
     they do from Claude's pane: palace would otherwise join that hill-ops
     through the $HILL_SOCKET it inherits, and its panes message would put
     the test's preview and Claude in place of yours. A test that wants a
-    hill-ops sets its own."""
+    hill-ops sets its own. PALACE_TREE and PALACE_LIVE, which the shim sets
+    for a palace run from a live checkout (work/143), go too."""
     for name in list(os.environ):
-        if name.startswith("HILL_") or name in ("TMUX", "TMUX_PANE"):
+        if name.startswith("HILL_") or name in ("TMUX", "TMUX_PANE", "PALACE_TREE", "PALACE_LIVE",
+                                                  "PALACE_HILL_OPS", "PALACE_FELL_BACK"):
             monkeypatch.delenv(name)
 
 

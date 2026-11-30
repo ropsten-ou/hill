@@ -29,7 +29,10 @@ vault.stamp()                             # changes when notes or folders do
   `Note` has its `path`, `relpath` (from the vault's top, with `/`),
   `folder`, `title`, `tags`, `refs` (its links in text order; `links` has
   just the `[[link]]` targets) and `modified` time; `note.body` reads it
-  from disk.
+  from disk. Only `.md` and `.markdown` files are read for frontmatter and
+  links (`MARKDOWN`): a file listed under another suffix, such as a screen
+  capture, loads plain, its file name as title, no fields or links, and
+  all of it body; a note still links to it by path.
 - **Titles:** a note's frontmatter `title:` if it has one, otherwise its file
   name.
 - **Tags:** `tags:` in the frontmatter, as a list or comma-separated, with or
@@ -44,7 +47,10 @@ vault.stamp()                             # changes when notes or folders do
 - **Watching:** `stamp()` stats the notes rather than reading them: their
   paths, sizes and modification times, and the top-level folders. Poll it
   and read the notes again when it changes, to follow edits made outside
-  your program.
+  your program. A `Vault` keeps each folder's listing and lists a folder
+  again only once its modification time changes (a file added, removed
+  or renamed in it), so after the first walk a stamp costs a stat per
+  folder and per note, not a listing per folder.
 - **Modified time:** a numeric `updated_at:` (Unix time), otherwise the
   file's modification time.
 - **Links:** `[[Title]]` links resolve by title (or path). Ordinary links

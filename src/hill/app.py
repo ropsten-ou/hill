@@ -9,26 +9,31 @@ runs too, over it.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
 import shutil
+import signal
+import importlib.metadata
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from rich.style import Style
 from rich.text import Text
 from textual import events, on
 from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding
+from textual.keys import format_key
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
@@ -37,17 +42,22 @@ from textual.widgets import Input, Markdown, Static, Tree
 from textual.widgets.tree import TreeNode
 
 from keyline import Key, Keyline
-from mdvault import LinkGraph, Note, Vault
+from mdvault import MARKDOWN, LinkGraph, Note, Vault, parse
 from settings_panel import JsonStore, OverlayStore, StoreError
 from hill_client import Client, Hover
 
 from .calendar import ActivityCalendar
-from .claude import (WORK, WRITE_BACK, cold_at, forget, keep_shown, pane_name, pane_spec, read_states, selected, shown, state_of, talk_key,
-                     wants_write_back)
+from .claude import (ASKABLE, PAUSE, PAUSE_CUT, WORK, WRITE_BACK, _held_by, _held_said, _live_sessions, cold_at, desk_note,
+                     forget, item_session, keep_desk_note, keep_shown, session_of, hosts_work, key_name, next_step, pane_name, pane_spec, pause_step, programs_on, read_record, read_states, selected, shown, band_line,
+                     state_of, talk_key, wants_write_back, write_record)
+from . import hints
+from . import job as jobs
+from .go import Claimed, claim, moved_on, record_go, record_read, record_status, this_host
 from .config import PROFILE, README, palace_config_path, state_home, vault_path
-from .restart import CHECK_SECONDS, LOOP, RESTART, RESTART_ALL, CodeWatch
-from .side import FOCUSED, PENDING, ROLES, Sides, copy_selection, heading, restart_hint
-from .sync import done_states, git_state, last_commit_at, last_commits, repo_root
+from .restart import CHECK_SECONDS, LOOP, RESTART, RESTART_ALL, CodeWatch, pane_command
+from .side import (CLICK_ONLY, FOCUSED, HIT_NOTHING, ChipClicks, FRONTMATTER_CSS, LINK_CSS, PENDING, ROLES, Sides, action_name, copy_selection, frontmatter,
+                   desk_text, heading, job_text, restart_hint, SCREEN_CSS, show_body)
+from .sync import Commit, done_states, git_stamp, git_state, last_commit_at, last_commit_times, last_commits, repo_root, to_push
 
 # Most useful first: hints that don't fit the pane are dropped from the end.
 LIST_KEYS = [
@@ -60,6 +70,7 @@ LIST_KEYS = [
     Key("w", "in progress", "work"),
     Key("z", "zoom", "zoom"),
     Key("r", "rename", "rename"),
+    Key("t", "tick", "tick"),
     Key("Tab", "next pane", "app.focus_next"),
 ]
 MAP_KEYS = [
@@ -105,15 +116,24 @@ APP_ACTIONS = {action for _, _, action in APP_KEYS}
 SCRIPTS = ("sync", "scan")
 """The scripts of ~/projects that palace runs and reads, where the folder
 has them: `:sync` and `:scan`, the Overview's lines from them, and the
-list's ⏳, 🤍 and ⚠. A folder without them is offered none of that."""
+list's ⏳, ⌛, 🤍 and ⚠. A folder without them is offered none of that."""
 SCRIPT_SECONDS = 300
+GO_START = 300
+"""How long a session a go started has to start answering before go_next
+stops waiting on it."""
 """How long `:sync` or `:scan` may run before palace gives up on it."""
+STOP_GRACE = 1.5
+"""How long a script palace stops has, after SIGTERM, before SIGKILL
+(_run_stoppable): git removes its lock files on the first, not the second."""
 SCRIPT_LINES = 12
 SCRIPT_NOTICE = 20
 """How many of its lines, and for how many seconds, palace shows of what
 `:sync` or `:scan` said."""
 ITEM_STATUSES = ("open", "ready", "doing", "waiting", "running", "done", "dropped")
 """The statuses a work item can have (the README's What a work item is)."""
+FINISHED = ("done", "dropped")
+"""The statuses of an item whose conversation is over: once it's pushed,
+palace wraps its session (NotesScreen.finished)."""
 # For hill-ops's command line: name, arguments, what it does, and the choices for
 # its argument where there's a fixed list.
 COMMANDS = [
@@ -121,25 +141,39 @@ COMMANDS = [
     ("rename", "[TITLE]", "rename the selected note (links to it aren't updated)"),
     ("edit", "", "open the selected note in micro"),
     ("search", "[TEXT]", "show only notes whose titles contain TEXT; no TEXT shows all"),
-    ("status", "[STATUS]", "show only work items in progress, or with STATUS (a status or a mark)",
-     ["open", "ready", "waiting", "running", "doing", "done", "dropped", "due", "dead", "decide"]),
+    ("status", "[STATUS]", "show only work items in progress, or with STATUS (a status or a mark; hidden: the done items the list hides)",
+     ["open", "ready", "waiting", "running", "doing", "done", "dropped", "due", "go", "dead", "after", "decide",
+      "veto", "parked", "hidden"]),
     ("select", "ITEM", "select a note: its path in the folder, or a work item as PROJECT NNN"),
     ("set-status", "STATUS [ITEM]", "set the selected work item's status, or ITEM's, with since: today",
      list(ITEM_STATUSES)),
     ("work", "[ITEM]", "the selected work item's session in Claude's pane, or ITEM's: Claude starts on it"),
+    ("go", "[ITEM|all]", "give the selected work item its go, or ITEM's, when it's your turn (due or go); all: "
+     "every one homed on this machine, and the sessions parked here on items doing, in the ticked projects when "
+     "some are, once you say yes. On the runner's "
+     "machine a ready item gets go: today and the runner takes it; else it turns doing and its session starts here",
+     ["all"]),
+    ("resume", "all", "bring back the sessions a crash or hill-ops's end cut off (!), once you say yes, one at a time "
+     "as :go all starts its sessions; each first checks what its turn left", ["all"]),
     ("sync", "", "run the folder's sync script with --pull: what's out of step, pulled, and the work items scanned"),
     ("scan", "", "run the folder's scan script: which waits are over, which jobs died"),
     ("map", "", "the links map, or back to the list"),
     ("home", "", "the map from the home note"),
     ("here", "", "the map from the selected note"),
-    ("zoom", "", "only the last projects worked on, or them at the top (List → Zoom style), and back"),
+    ("zoom", "", "only the ticked projects and those with a session, or them at the top (List → Zoom style), "
+     "and back; with none ticked, the last ones worked on"),
+    ("tick", "[PROJECT]", "tick the project under the cursor, or PROJECT, into the zoom, or out of it"),
     ("calendar", "", "hide or show the calendar"),
     ("preview", "", "hide or show the preview"),
+    ("frontmatter", "", "hide or show the note's frontmatter above it in the preview (Preview → Frontmatter)"),
     ("full", "", "the preview at full width, and back"),
     ("settings", "[GROUP]", "the settings, on GROUP", ["list", "calendar", "preview", "sync", "palace"]),
     ("shell", "", "your shell, in the folder"),
     ("restart", "[all]", "restart the panes whose code changed, each once it's idle; all: hill-ops and everything in it",
      ["all"]),
+    ("pause", "[this]", "wait for Claude's sessions, have each write its item back, park them and quit; "
+     "the next start shows them to carry on. Again: stop pausing. this: the selected note's session alone, "
+     "and palace stays up", ["this"]),
     ("quit", "", "quit palace; changed notes are committed and pushed"),
 ]
 # For hill-ops's key tree, opened with Space: each command that has no key of
@@ -156,7 +190,9 @@ TREE = [
         ("q", "decide", "status decide"),
     ]),
     ("w", "work on it", "work"),
-    ("v", "view", [("z", "zoom", "zoom")]),
+    ("g", "give the go", [("g", "this item", "go"), ("a", "all here", "go all"), ("r", "resume cut off", "resume all")]),
+    ("p", "pause its session", "pause this"),
+    ("v", "view", [("z", "zoom", "zoom"), ("f", "frontmatter", "frontmatter")]),
     ("s", "sync, scan", [("s", "sync", "sync"), ("c", "scan", "scan")]),
     ("r", "restart", [("r", "changed panes", "restart"), ("a", "all", "restart all")]),
 ]
@@ -169,12 +205,13 @@ HELP = [
         ("r", "rename the note (links to it aren't updated)"),
         ("/", "search titles; Esc shows all notes again"),
         ("w", "only work items in progress, and back; Esc shows all notes again"),
-        ("z", "zoom on the last projects worked on (List → Zoom on), those that count as one together; "
-              "z again shows the whole list"),
+        ("z", "zoom on the ticked projects and those with a session; with none ticked, tick the last ones "
+              "worked on (List → Zoom on) first; z again shows the whole list"),
+        ("t", "tick the project under the cursor into the zoom, or out of it, with those that count as one"),
         ("m", "the links map"),
         ("g", "the map from the selected note"),
         ("h", "the map from the home note"),
-        ("click", "select, and open or close a folder, as Ret does"),
+        ("click", "select, and open or close a folder, as Ret does; on a project's box, tick it (t)"),
     ]),
     ("Map", [
         ("Ret", "open or close a note's links"),
@@ -186,20 +223,36 @@ HELP = [
         ("m", "back to the list, on the same note"),
     ]),
     ("Work items", [
-        ("● open", "pink: soon ready, still without a plan"),
-        ("● ready", "red: waits for your go"),
-        ("● waiting", "orange: waits for your answer"),
-        ("● running", "yellow: waits for something to finish"),
-        ("● to commit", "green: done, not committed"),
-        ("● to push", "blue: committed, not pushed"),
-        ("● done", "violet: all done"),
-        ("● sample", "grey: a sample, work/NNN-name-sample.md, made up to show the pattern; counted nowhere"),
-        ("⏳", "after the mark: its wait is over (./scan)"),
-        ("🤍", "after the mark: the job it waits on died (./scan)"),
-        ("❓N", "after the mark: N decisions wait on you, in its Before section"),
-        ("✦", "Claude's pane has a session on it; ✦ asks: Claude asks you something there"),
-        ("✦ (white)", "on a project's README, else its folder: Claude's pane has a session on the project"),
-        ("12m", "at the right: how long that session has been idle, or asking"),
+        ("○ open", "pink, empty: soon ready, still without a plan"),
+        ("▶ ready", "red: waits for your go"),
+        ("□ waiting", "orange: waits on you, another item, a day or an event (⌛ says which)"),
+        ("◐ running", "yellow, half way: waits for something to finish"),
+        ("✚ to commit", "green: done, not committed"),
+        ("↑ to push", "blue: committed, not pushed"),
+        ("✓ done", "violet: all done"),
+        ("◌ sample", "grey, with sample at the right: a sample, work/NNN-name-sample.md, made up to show the pattern; counted nowhere"),
+        ("🕳️ title", "dropped: not on the way to done, so no colour of the rainbow"),
+        ("*□ title", "before the title: the * of a session on it, then its status's glyph, in its colour"),
+        ("*", "bold, Claude's pane has a session on it; orange: Claude asks you something there; on a folder: on a line inside it that's hidden or closed"),
+        ("* (white)", "on the note a session on the project was started on, else its README, else its folder: Claude's pane has a session on the project"),
+        ("=", "bold, in the *'s place: its session is parked (:pause, :restart all, or it ended with a next: to do); selecting it carries it on; it goes once its item is done or dropped and pushed"),
+        ("!", "bold, in the *'s place: a crash or hill-ops's end cut its session off; selecting it carries it on; it goes once its item is done or dropped and pushed"),
+        ("&", "bold, in the *'s place: the item's session: is live on this machine in a Claude palace didn't start (a desk session, a terminal's); dim while idle; a go is refused and its pane offers no session; on a folder: on a line inside it that's hidden or closed"),
+        ("12m 2❓ 049⌛", "at the right border, each number left of its symbol, the hourglass last:"),
+        ("12m", "how long that session has been idle, or asking"),
+        ("N❓", "N decisions wait on you, in its Before section; none while ./scan says they're timed or parked"),
+        ("⌛", "what it waits on, not over yet: a day (10-20⌛), an item (049⌛, …⌛ in another project), a count and its target (1/50⌛), or an event (⌛) (./scan)"),
+        ("due⏳", "your turn: its wait is over, or something stopped that wants you; a click opens its session, and says why (./scan)"),
+        ("go", "ready, and waiting for your go; a click opens its session, and says why; :go gives the go (./scan)"),
+        ("decide N❓", "your turn: N open Decides in Before wait for your answer, in the ready red; a click opens its session (./scan)"),
+        ("veto 15:45⌛", "its timed Decide is picked for you at that time, unless you rule or hold it first; a click opens its session (./scan)"),
+        ("pick⏳", "dim: a timed Decide is due, the runner's next pass ticks it, nothing for you (./scan)"),
+        ("parked", "dim: its project is in maintenance, so it waits on nobody, its Decides included (./scan)"),
+        ("run⏳", "dim: the runner takes it at its next pass, nothing for you (./scan)"),
+        ("check⏳", "dim: ./checks reads it at the next sync, nothing for you (./scan)"),
+        ("loop⏳", "dim: its loop takes it at the next firing of its timer, nothing for you (./scan)"),
+        ("🤍", "the job it waits on died (./scan); a click shows why, from its host, and start again"),
+        ("← 008", "a done item kept blue by the commits of another, none of them its own; the preview names the commits"),
         ("⚠", "on a project's folder: the folder's sync couldn't fetch or pull its repo"),
     ]),
     ("Calendar", [
@@ -220,6 +273,11 @@ HELP = [
         ("Ret", "start Claude Code on the note's session, with what you typed as your first question; "
                 "from then on, Claude Code's own keys"),
         ("Ctrl-d", "before Claude starts: close the pane"),
+    ]),
+    ("Overview", [
+        ("Ret or click", "in hill-ops's Overview: select the line's item; one that's your turn shows its session "
+                         "and says why, the focus staying in the panel"),
+        ("◆ replica", "replica's unread wake reports: picking it, or a line under it, marks them read"),
     ]),
     ("palace", [
         (",", "the settings, on the part you're in, with Claude's tip under them"),
@@ -247,11 +305,29 @@ def _move_to(tree: Tree, node: TreeNode) -> None:
         tree.move_cursor(node)
 
 
+def _shown_leaf(node: TreeNode, note: Note) -> TreeNode | None:
+    """The list's leaf for `note` under `node`, if it shows: not inside a
+    closed folder."""
+    for child in node.children:
+        if isinstance(child.data, Note) and child.data.relpath == note.relpath:
+            return child
+        if child.children and child.is_expanded and (found := _shown_leaf(child, note)) is not None:
+            return found
+    return None
+
+
 def _pane(widget: Widget | None) -> Widget | None:
     """The part of the notes screen `widget` is in: the pane around it."""
     if widget is None:
         return None
     return next((node for node in widget.ancestors_with_self if node.has_class("pane")), None)
+
+
+def _frontmatter(text: str, body: str) -> str:
+    """A note's frontmatter as written, without its `---` lines, from its
+    text and its body (parse's); "" for a note without any."""
+    head = text[: len(text) - len(body)]
+    return "\n".join(head.splitlines()[1:-1]).strip("\n") if head else ""
 
 
 def _home_relative(path: Path) -> str:
@@ -273,7 +349,19 @@ LABEL_PROJECTS = 3
 the last ones selected in."""
 RECENT_PROJECTS = 10
 """How many of the projects selected in this hill-ops instance palace keeps, for
-`z` to zoom on (settings: List → Zoom on)."""
+`z` to tick (settings: List → Zoom on)."""
+TICKED, UNTICKED = "☑", "☐"
+TABS = {"app": "Notes", "view": "Preview", "claude": "Claude"}
+"""What palace calls its tabs while hill-ops shows one pane at a time,
+said in its hello: the list, the preview's pane and Claude's (work/127)."""
+GUIDES, ONE_PANE_GUIDES = 4, 2
+"""The list's guides, in cells a level: Textual's Tree's default, and
+while one pane shows at a time its narrowest, for the titles (work/127)."""
+TITLE_KEEPS = 12
+"""While one pane shows at a time, how many cells of a line's title the
+marks at its right leave it before they give way; past it the title is
+cut with … (NotesTree.render_label, work/127)."""
+"""The box on a project's line in the list: whether it's in the zoom."""
 
 
 def _instance() -> Path | None:
@@ -314,6 +402,15 @@ def instance_prefs(path: Path) -> JsonStore | OverlayStore:
     return OverlayStore(store, instance / f"{profile['app']}.json", own) if own else store
 
 
+@functools.cache
+def _setting_groups() -> dict[tuple[str, ...], str]:
+    """Which group of palace's profile holds each setting, by its key."""
+    import tomllib
+
+    profile = tomllib.loads(PROFILE.read_text())
+    return {tuple(s["key"]): g["id"] for g in profile.get("groups", []) for s in g.get("settings", [])}
+
+
 def project_of(relpath: str | None, root: Path) -> str | None:
     """The top-level folder `relpath` is in, or is: its project, in
     ~/projects."""
@@ -345,6 +442,23 @@ def zoom_groups(recent: list[str], projects: list[str], count: int) -> list[list
         groups.append([project, *(p for p in projects if p != project and one_project(p, project)
                                   and not any(p in group for group in groups))])
     return groups
+
+
+def tick_groups(ticks: list[list[str]], project: str, projects: list[str]) -> list[list[str]]:
+    """The ticks once `project` is ticked or unticked: its group goes, or
+    comes in last, with the projects that count as one with it
+    (one_project) and aren't ticked yet."""
+    if any(project in group for group in ticks):
+        return [group for group in ticks if project not in group]
+    return [*ticks, [project, *(p for p in projects if p != project and one_project(p, project)
+                                and not any(p in group for group in ticks))]]
+
+
+def _groups(value: object) -> list[list[str]] | None:
+    """`value` if it's a list of groups of projects, as the session keeps them."""
+    if isinstance(value, list) and all(isinstance(g, list) and all(isinstance(p, str) for p in g) for g in value):
+        return value
+    return None
 
 
 def _read_label() -> list[str]:
@@ -422,7 +536,7 @@ def offered(root: Path | None = None) -> tuple[list, list, list]:
     folder doesn't have (SCRIPTS); all of them without a folder, as the
     reference gives them (hill.reference)."""
     missing = set() if root is None else set(SCRIPTS) - scripts(root)
-    needs = {"⏳": "scan", "🤍": "scan", "⚠": "sync"}
+    needs = {"due⏳": "scan", "go": "scan", "run⏳": "scan", "check⏳": "scan", "loop⏳": "scan", "⌛": "scan", "🤍": "scan", "⚠": "sync"}
     commands = [c for c in COMMANDS if c[0] not in missing]
     help = [(part, [(key, text) for key, text in keys if needs.get(key) not in missing]) for part, keys in HELP]
     tree = []
@@ -446,27 +560,255 @@ def _work_scan() -> dict:
     return state if isinstance(state, dict) else {}
 
 
-def read_work_scan(root: Path) -> dict[Path, str]:
-    """What ~/projects/scan last said of work items: "dead" for one whose
-    job died, "due" for one whose wait is over, by its file. Its paths are
-    from the folder it scans, `root`, where the script is. Nothing without
-    a scan."""
-    state = _work_scan()
+def runner_host(state: dict | None = None) -> str | None:
+    """The machine ~/projects/runner runs on, as the scan names it
+    (`runner_host`, work/087); None without one, where every go starts a
+    session."""
+    host = (_work_scan() if state is None else state).get("runner_host")
+    return host if isinstance(host, str) and host else None
+
+
+def read_work_scan(root: Path, state: dict | None = None) -> dict[Path, str]:
+    """What ~/projects/scan last said of work items, by its file: "dead" for
+    one whose job died, whoever's turn it reads (work/114); else, from its
+    `turn`, "due" for one that's yours, the word
+    of TURN_WORDS for a machine's, nothing for nobody's; but its `act` where
+    an open Decide sets the turn, "decide",
+    "veto" or "pick", and "parked" for one parked by its project's
+    maintenance mode (desk work/184), say so instead (work/130). A scan
+    without `turn`, a machine's not pulled yet, says "due" of one whose
+    wait is over, as before. Its paths are from the folder it scans, `root`, where
+    the script is. Nothing without a scan. `state` is the scan's file, when
+    it has been read already."""
+    state = _work_scan() if state is None else state
     marks: dict[Path, str] = {}
     for item in state.get("items") or []:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str):
             continue
         job = item.get("job") if isinstance(item.get("job"), dict) else {}
+        turn = item.get("turn") if isinstance(item.get("turn"), dict) else None
         if job.get("state") == "dead":
-            marks[(root / item["path"]).resolve()] = "dead"
-        elif item.get("due") is True:
-            marks[(root / item["path"]).resolve()] = "due"
+            mark = "dead"
+        elif turn is None:  # a scan without `turn`
+            mark = "due" if item.get("due") is True else None
+        elif turn.get("parked"):
+            mark = "parked"
+        elif turn.get("act") in ACTS:
+            mark = turn["act"]
+        else:
+            mark = TURN_WORDS.get(turn.get("who")) or ("due" if turn.get("who") == "pierre" else None)
+        if mark:
+            marks[(root / item["path"]).resolve()] = mark
     return marks
+
+
+def read_work_turns(root: Path, state: dict | None = None) -> dict[Path, dict]:
+    """The scan's `turn` of each work item (who, why, and from which
+    machine's scan), by its file (`root` as in read_work_scan)."""
+    state = _work_scan() if state is None else state
+    return {(root / item["path"]).resolve(): item["turn"] for item in state.get("items") or []
+            if isinstance(item, dict) and isinstance(item.get("path"), str) and isinstance(item.get("turn"), dict)}
+
+
+def read_work_contracts(root: Path, state: dict | None = None) -> dict[Path, dict]:
+    """The scan's `contract` of each work item not closed, what it hands a
+    runner run (trigger, prompt, check, stop, each `{mark, why}`, and
+    `missing`; desk work/190), by its file (`root` as in
+    read_work_scan), for the preview's heading (work/132)."""
+    state = _work_scan() if state is None else state
+    return {(root / item["path"]).resolve(): item["contract"] for item in state.get("items") or []
+            if isinstance(item, dict) and isinstance(item.get("path"), str)
+            and isinstance(item.get("contract"), dict)}
+
+
+def _run_stoppable(argv: list[str], cwd: Path, stop: threading.Event,
+                  seconds: float = SCRIPT_SECONDS) -> tuple[str, bool] | None:
+    """Run one of the folder's scripts off the screen's thread: what it said
+    (its output and errors together) and whether it failed; None once `stop`
+    is set, when palace quits or restarts (work item 109). The script runs
+    in a session of its own, without palace's terminal for its input, so
+    that palace can stop it with its children (git, ssh), which hold its
+    output, and a prompt of theirs can't take palace's keys. Stopped, or
+    past `seconds`, the whole group gets SIGTERM, then SIGKILL."""
+    try:
+        proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+    except OSError as e:
+        return str(e), True
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            said, _ = proc.communicate(timeout=0.2)
+            return said.strip(), proc.returncode != 0
+        except subprocess.TimeoutExpired:
+            pass
+        if stop.is_set():
+            _stop_group(proc)
+            return None
+        if time.monotonic() > deadline:
+            _stop_group(proc)
+            return f"{Path(argv[0]).name} timed out after {seconds:g} seconds", True
+
+
+def _stop_group(proc: subprocess.Popen) -> None:
+    """Stop a script _run_stoppable started, and its children: SIGTERM, up to
+    STOP_GRACE, then SIGKILL. A child that left the group and keeps the
+    output open is left to it, the pipe closed."""
+    for sig, wait in ((signal.SIGTERM, STOP_GRACE), (signal.SIGKILL, 1.0)):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.communicate(timeout=wait)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    if proc.stdout is not None:
+        proc.stdout.close()
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OverflowError):
+        pass
+    return True
+
+
+def rescan_sign(root: Path, state: dict) -> tuple | None:
+    """Whether ~/projects/scan, in `root`, should run again before its file,
+    `state`, is read (work item 066): a work item's file, or a pid file
+    named by a job on the scan's host, changed since it last ran, or a job's
+    pid it saw alive is gone. Then what changed, so that one change runs it
+    once; None when nothing did, or without a scan to compare with."""
+    try:
+        scanned = datetime.fromisoformat(str(state.get("scanned")).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+    files = [*root.glob("*/work/*.md")]
+    gone = []
+    for item in state.get("items") or []:
+        job = item.get("job") if isinstance(item, dict) and isinstance(item.get("job"), dict) else {}
+        found = re.fullmatch(rf"{re.escape(str(state.get('host')))}:pid:(.+)", str(job.get("name") or ""))
+        if not found:
+            continue
+        files.append(Path(os.path.expanduser(found[1])))
+        pid = re.fullmatch(r"pid (\d+)", str(job.get("detail") or ""))
+        if job.get("state") == "alive" and pid and not _pid_alive(int(pid[1])):
+            gone.append(int(pid[1]))
+    newest = 0.0
+    for file in files:
+        try:
+            newest = max(newest, file.stat().st_mtime)
+        except OSError:
+            pass
+    if newest < scanned and not gone:
+        return None
+    return newest, tuple(gone)
+
+
+Wait = tuple[str, Any]
+"""One thing a work item waits on (read_work_waits): ("day", "2026-10-20"),
+or an instant as written; ("item", the other item's file); ("event", what
+happens), for a manual wait; ("count", a _Count), for any other.
+An item's wait is a fileMatches on its `^status: ` line (done, or done or
+dropped)."""
+
+
+class _Count(NamedTuple):
+    """A count a work item waits on: the scan's echo, and its count and
+    target when the scan says them (a scan from before hill work/075 doesn't)."""
+    echo: str
+    n: int | None = None
+    gte: int | None = None
+
+    def said(self) -> str | None:
+        """*1/50*, for the ⌛; None for a target of 1, which says only that
+        something has to happen once, or one the scan didn't say."""
+        return f"{self.n}/{self.gte}" if self.n is not None and self.gte is not None and self.gte > 1 else None
+
+
+def _atom_wait(atom: dict) -> Wait | None:
+    """What one of the scan's atoms says an item waits on, or None when it
+    holds nothing up: ripe, or unreadable (the scan reports those). A scan
+    from before atoms said their kind gives a day by its echo."""
+    state, echo = atom.get("state"), str(atom.get("echo") or "")
+    if state not in ("ripening", "manual"):
+        return None
+    kind = atom.get("kind")
+    if kind == "date" or kind is None and re.fullmatch(r"gate \S+", echo):
+        return "day", str(atom.get("at") or echo.removeprefix("gate "))
+    if state == "manual":
+        return "event", str(atom.get("text") or echo.removeprefix("manual: "))
+    if kind == "fileMatches" and str(atom.get("pattern", "")).startswith("^status: "):
+        path = Path(os.path.expanduser(str(atom.get("path") or "")))
+        if WORK_ITEM.search(path.as_posix()):
+            return "item", path.resolve()
+    n, gte = atom.get("n"), atom.get("gte")
+    return "count", _Count(echo, *((n, gte) if isinstance(n, int) and isinstance(gte, int) else ()))
+
+
+def read_work_waits(root: Path, state: dict | None = None) -> dict[Path, tuple[Wait, ...]]:
+    """What each work item whose `after:` isn't over yet waits on, as
+    ~/projects/scan last said, by its file (`root` as in read_work_scan):
+    for `all:`, each atom that holds it up; for `any:`, the soonest day,
+    else the first."""
+    state = _work_scan() if state is None else state
+    waits: dict[Path, tuple[Wait, ...]] = {}
+    for item in state.get("items") or []:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str) or item.get("due") is True:
+            continue
+        after = item.get("after") if isinstance(item.get("after"), dict) else {}
+        found = [w for a in after.get("atoms") or [] if isinstance(a, dict) and (w := _atom_wait(a))]
+        if found and after.get("mode") == "any":
+            days = sorted(str(value) for kind, value in found if kind == "day")
+            found = [("day", days[0])] if days else found[:1]
+        if found:
+            waits[(root / item["path"]).resolve()] = tuple(found)
+    return waits
+
+
+def _wait_day(at: str, short: bool = False) -> str:
+    """A day or instant a work item waits until, as palace shows it: the
+    day, an instant in local time; `short`, without the year (10-20)."""
+    try:
+        when = datetime.fromisoformat(at.replace("Z", "+00:00"))
+    except ValueError:
+        return at
+    if "T" not in at:
+        return f"{when:%m-%d}" if short else at
+    when = when.astimezone()
+    return f"{when:%m-%d %H:%M}" if short else f"{when:%Y-%m-%d %H:%M}"
 
 
 SYNC_LATE = timedelta(hours=1)
 """How old ~/projects/sync's state file gets before the Overview warns:
 its timer runs every 15 minutes, so a few missed runs."""
+
+
+def _version(checkout: Path = Path(__file__).resolve().parents[2]) -> str | None:
+    """palace's version for its hello, which hill-ops's event log keeps, so
+    the usability audit can split a count where palace changed (work/085):
+    `git describe --always --dirty` of its checkout, else the installed
+    package's version."""
+    try:
+        done = subprocess.run(["git", "-C", str(checkout), "describe", "--always", "--dirty"],
+                              capture_output=True, text=True, timeout=5)
+        if done.returncode == 0 and done.stdout.strip():
+            return done.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        return importlib.metadata.version("hill")
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
 
 def read_sync(now: datetime | None = None) -> dict:
@@ -511,10 +853,247 @@ def read_mirrors() -> dict[Path, str]:
     return {Path(path): host for path, host in mirrors.items() if isinstance(host, str) and host}
 
 
+REPLICA = ":replica"
+"""The id of the Overview's heading of replica's unread wake reports
+(work/126): no note's, as GO_ALL. Its rows are REPLICA_ROW and their
+place, never text from a report."""
+REPLICA_ROW = "replica:"
+REPLICA_SHOWN = 8
+"""How many rows the replica group shows; the rest are counted in its
+heading's help."""
+REPLICA_FILES = ("reports.jsonl", "reports-*.jsonl")
+"""replica's reports, in $XDG_STATE_HOME/replica (else ~/.local/state's):
+its own on its machine, else the copy sync makes on another,
+`reports-<machine>.jsonl`, whichever is there first (work/087)."""
+REPLICA_KINDS = ("items", "dead", "done", "stuck", "decides")
+"""A report's rows the group shows, in this order within a report; `left`
+and `answered` are what you just did, so it leaves them out, as wake does."""
+DIGEST = ":replica-digest"
+"""The id of the heading of replica's newest unread digest (work/131), the
+standing view of what could close, what's stalled and what's yours: no
+note's, as REPLICA. Its rows are DIGEST_ROW and their place."""
+DIGEST_ROW = "digest:"
+DIGEST_LISTS = {"close": " ◎ ", "stalled": " ⏸ ", "diminishing": " ↘ ", "pierre": " ⏳ ", "next": " → "}
+"""A digest's lists the group shows as rows, in this order, with their
+marks; `next` from the report's own `next` field (replica 025). `handoff`
+is counted in the heading only: its items are in another list already."""
+DIGEST_RESET = f"{DIGEST_ROW}reset:"
+"""The ids of a digest's reset rows (work/158), first in its group, by
+place: a held limit reset to press or plan, from the digest's `reset`
+field (replica 036), no item's."""
+DIGEST_SHARE = 3
+"""How many rows each of a digest's lists draws, `next` aside, which draws
+REPLICA_SHOWN (work/139): every list reaches the screen, and a short list's
+spare share stays unused."""
+OVERVIEW_GROUPS = ("sessions", "sync", "replica", "replica digest", "your go", "items", "other projects", "later")
+"""The Overview's groups, top to bottom, each named in the separator above
+it (work/131): `other projects` only zoomed with List → Zoom style top."""
+DECIDE_CUT = 72
+"""How much of a Decide line its row shows; the whole line is in its help."""
+
+
+DESK_FILES = ("desk.json", "desk-*.json")
+"""replica's desk queue (replica 027), beside its reports: its own on its
+machine, else the copy sync makes on another, `desk-<machine>.json`,
+whichever is there first (work/141)."""
+
+
+DESK_MARK = "◇"
+"""After the count of a desk's rows, at the right of its line, while its
+brief is unread (work/141)."""
+_desks: dict[Path, tuple[int, dict]] = {}
+
+
+def read_desk() -> dict:
+    """replica's desk.json (DESK_FILES): `{at, brief, projects: {<p>: {rows,
+    log}}}`. Nothing for no file, or one that isn't a JSON object. Read
+    again only when the file changes, as the list asks at every draw."""
+    folder = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "replica"
+    for path in (found for pattern in DESK_FILES for found in sorted(folder.glob(pattern))):
+        try:
+            stamp = path.stat().st_mtime_ns
+            if (cached := _desks.get(path)) is not None and cached[0] == stamp:
+                return cached[1]
+            desk = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return {}
+        desk = desk if isinstance(desk, dict) else {}
+        _desks[path] = (stamp, desk)
+        return desk
+    return {}
+
+
+def read_replica() -> list[dict]:
+    """replica's wake reports (REPLICA_FILES), oldest first: each a row
+    with an `id`. Bad lines are skipped; nothing without a file."""
+    folder = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "replica"
+    for path in (found for pattern in REPLICA_FILES for found in sorted(folder.glob(pattern))):
+        try:
+            text = path.read_text()
+        except OSError:
+            continue
+        reports = []
+        for line in text.splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and isinstance(row.get("id"), str):
+                reports.append(row)
+        return reports
+    return []
+
+
+def _replica_state() -> Path:
+    return state_home() / "replica.json"
+
+
+def _is_digest(report: dict) -> bool:
+    return report.get("kind") == "digest"
+
+
+def _read_replica_state() -> dict:
+    try:
+        state = json.loads(_replica_state().read_text())
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def unread_replica(reports: list[dict]) -> list[dict]:
+    """The change reports after the last one read, then the newest digest
+    after the last digest read (palace's replica.json, one per machine:
+    `read`, and `digest`, which `read` stands for until a digest is read,
+    work/131). On the first run, with no state, every report so far counts
+    as read, so the backlog never replays."""
+    if not reports:
+        return []
+    state = _read_replica_state()
+    read = state.get("read")
+    if not isinstance(read, str):
+        _write_replica_read(read=max(report["id"] for report in reports))
+        return []
+    seen = state.get("digest") if isinstance(state.get("digest"), str) else read
+    digests = [report for report in reports if _is_digest(report) and report["id"] > seen]
+    return [report for report in reports if not _is_digest(report) and report["id"] > read] + digests[-1:]
+
+
+def _write_replica_read(**marks: str) -> None:
+    """Write palace's replica.json with `marks` (read, digest) over what it
+    holds; a `read` written where no `digest` is yet keeps the old `read` as
+    the digest's, so reading the reports never reads a digest."""
+    path = _replica_state()
+    state = _read_replica_state()
+    if "read" in marks and isinstance(state.get("read"), str) and "digest" not in state:
+        state["digest"] = state["read"]
+    state.update(marks)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        new = path.with_name(f".{path.name}.{os.getpid()}")
+        new.write_text(json.dumps(state))
+        new.replace(path)
+    except OSError:
+        pass  # shown again next time
+
+
+def mark_replica_read(reports: list[dict], how: str, root: Path,
+                      shown: dict[str, list[str]] | None = None) -> None:
+    """Mark `reports` read: palace's state takes the newest change report
+    as `read` and the newest digest as `digest`, and each adds its row to
+    the folder's goes/<host>.jsonl (record_read), `how` heading or row,
+    with `shown`, by report id, the keys of its rows the Overview drew
+    (work/137): none for a report none of whose rows showed."""
+    if not reports:
+        return
+    marks = {}
+    for key, kind in (("read", False), ("digest", True)):
+        if ids := [report["id"] for report in reports if _is_digest(report) == kind]:
+            marks[key] = max(ids)
+    _write_replica_read(**marks)
+    for report in reports:
+        try:
+            record_read(root, report["id"], how, this_host(),
+                        rows=None if shown is None else shown.get(report["id"], []))
+        except OSError:
+            pass
+
+
+def _reset_row(row) -> tuple[bool, str, str] | None:
+    """A digest's `reset` row (replica wake's docstring, Reset) as (due,
+    its row's words, its help's), the help in the words of wake's
+    reset_md(); None for a row that isn't one, skipped (work/158)."""
+    if not isinstance(row, dict) or not isinstance(reset := row.get("reset"), str):
+        return None
+    num = lambda key: value if isinstance(value := row.get(key), (int, float)) and not isinstance(value, bool) else None
+    pct, reading = num("pct"), row.get("reading") if isinstance(row.get("reading"), str) else "?"
+    if row.get("kind") == "plan" and row.get("phase") in ("before", "due") and isinstance(row.get("at"), str):
+        at = row["at"][:16] + "Z"
+        if row["phase"] == "due":
+            back = f", it gives back ~{num('giveback'):.0f} points of the week" if num("giveback") is not None else ""
+            return (True, f"PRESS the {reset} reset now: Fable {pct or 0:.0f}% · planned {at}",
+                    f"PRESS the {reset} reset now (claude.ai/settings/usage, Limit resets): Fable {pct or 0:.0f}% "
+                    f"used at the reading of {reading}{back}; planned for {at}; then `budget.py log-reset {reset}`.")
+        behind = row.get("behind")
+        pace = ("pace unknown" if not isinstance(behind, bool) else "BEHIND" if behind else "on pace")
+        verdict = ("pace unknown (no measured burn)" if not isinstance(behind, bool) else
+                   "BEHIND: Fable is the pick until it catches up" if behind else "on pace")
+        h = num("h") or 0
+        return (False, f"{reset} planned {at}, in {h:.0f} h: Fable {pct or 0:.0f}%, {pace}",
+                f"the {reset} reset is planned for {at}, in {h:.0f} h: Fable {pct or 0:.0f}% at the reading of "
+                f"{reading}, {verdict}.")
+    n, days, expires = num("n"), num("days"), row.get("expires")  # whole, as reset_md()'s %d
+    if row.get("kind") != "held" or n is None or days is None or not isinstance(expires, str):
+        return None
+    n, days = int(n), int(days)
+    how = ("plan its press with `budget.py plan-reset fable`" if reset == "fable" else
+           f"press it on claude.ai/settings/usage, Limit resets, then `budget.py log-reset {reset}`; when is "
+           "your call (plan-reset takes fable only)")
+    pool = f" The all-models pool: {pct:.0f}% at the reading of {reading}." if pct is not None else ""
+    return (False, f"{reset} ({n} held) expires {expires[:10]}, in {days} d: unused, it is lost"
+                   + (f" · pool {pct:.0f}%" if pct is not None else ""),
+            f"the {reset} reset ({n} held) expires {expires}, in {days} d: unused, it is lost. "
+            f"{how[0].upper() + how[1:]}.{pool}")
+
+
+def _replica_when(report: dict) -> str:
+    """When a report was written, as HH:MM here: its `at`, else its id's
+    r-YYYYMMDDTHHMMSSZ."""
+    for value, pattern in ((report.get("at"), None), (report.get("id"), "r-%Y%m%dT%H%M%SZ")):
+        try:
+            when = datetime.strptime(value, pattern).replace(tzinfo=timezone.utc) if pattern else \
+                datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            continue
+        return f"{when.astimezone():%H:%M}"
+    return ""
+
+
+def _replica_entry(entry: Any) -> tuple[str, str] | None:
+    """A report row's path (or repo) and its words: its why, Decide line,
+    detail or note, whichever it has."""
+    if isinstance(entry, str):
+        return entry, ""
+    if not isinstance(entry, dict):
+        return None
+    path = next((entry[key] for key in ("path", "repo", "item") if isinstance(entry.get(key), str)), None)
+    if path is None:
+        return None
+    words = next((entry[key] for key in ("why", "line", "detail", "note", "text") if isinstance(entry.get(key), str)), "")
+    return path, words
+
+
+def _replica_name(path: str) -> str:
+    """A work item's path as the Overview names it, `hill 126`; any other
+    path as it is."""
+    if (match := re.match(r"^(.+)/work/(\d+)[^/]*\.md$", path)):
+        return f"{match.group(1)} {match.group(2)}"
+    return path
+
+
 def _overview_where(scan: bool) -> str:
     """What the Overview's lines are, and, where the folder has a scan
     script, when ~/projects/scan last looked which are due, and where."""
-    where = "Work items that want something"
+    where = "Work items that want something, then those in progress"
     if not scan:
         return where
     state = _work_scan()
@@ -538,8 +1117,9 @@ def _write_place(place: dict) -> None:
             pass  # palace starts on the first note next time, as before
 
 
-# How often palace looks whether the vault changed outside it.
-POLL_SECONDS = 1.0
+# How often palace looks whether the vault changed outside it: each look
+# stats every folder and note, about 2.5 ms on ~/projects (work item 060).
+POLL_SECONDS = 2.0
 
 # How often palace looks how far done work items have got in git: a commit
 # or a push changes no note, so the vault's stamp doesn't see it.
@@ -549,10 +1129,38 @@ GIT_POLL_SECONDS = 3.0
 # and how long a note must stay selected for Claude's pane to follow it, so
 # holding ↓ doesn't start a program for every note on the way.
 CLAUDE_SECONDS = 1.0
+DESK_NOTE_WITHIN = 60.0
+"""How soon after `claude` starts on a project palace takes the note
+selected as the one it was started on: a palace started later doesn't
+take whatever note is selected then."""
 PARK_AFTER = 50
 """Palace → Park idle sessions after's default, in minutes: the prompt
 cache's hour, less a margin, so that a session parks once its cache
 can't help any more."""
+STAR = "*"
+"""The mark of a session in Claude's pane, before the dot in the list and
+the Overview, and after a folder's arrow: bold, as PAUSED and CUT are.
+ASCII, one cell, so it grows with the font as the letters do: a one-cell
+symbol such as ✦ or ⏸ came from a fallback font squeezed into its cell,
+smaller than the two-cell emoji beside it (work/116)."""
+PAUSED = "="
+"""The mark, in STAR's column of the list and the Overview, of a work
+item whose session `:pause` parked; the Overview gives it a session on a
+project too."""
+CUT = "!"
+"""PAUSED's like for a session a crash cut off (PalaceApp.keep_record)."""
+APART = "&"
+"""The mark, in STAR's column, of a work item whose `session:` is live on
+this machine in a program palace didn't start (a desk session, a
+terminal's; desk work/206): as the shell's &, a job running
+apart from you. Not STAR, which says the session is in Claude's pane, a
+key away. Bold, dim while that session is idle, bright while busy; under
+STAR, over PAUSED and CUT."""
+PAUSE_ASKS_AFTER = 30
+"""Palace → Pause asks after's default, in minutes."""
+PAUSE_STOP_WAIT = 2.0
+"""How long `:pause` gives a session it stopped (Escape) to drop its
+turn, in seconds, before it types PAUSE_CUT."""
 CLAUDE_AFTER = 0.3
 # How long `:work` waits for a session's program to say which pane it runs
 # in, as tries of so many seconds.
@@ -566,18 +1174,63 @@ WORK_WAIT = 0.2
 MARKS = {
     "open": ("#f783ac", "#d6336c"),  # pink: soon ready, still without a plan
     "ready": ("#ff6b6b", "#e03131"),  # red: waits for your go
-    "waiting": ("#ffa94d", "#e8590c"),  # orange: waits for your answer
+    "waiting": ("#ffa94d", "#e8590c"),  # orange: waits on you, an item, a day or an event
     "running": ("#ffd43b", "#f08c00"),  # yellow: waits for something to finish
     "to commit": ("#69db7c", "#2f9e44"),  # green: done, not committed
     "to push": ("#4dabf7", "#1971c2"),  # blue: committed, not pushed
     "done": ("#b197fc", "#7048e8"),  # violet: all done
 }
+GLYPHS = {
+    "open": "○",  # empty: no plan yet
+    "ready": "▶",  # waits for your go
+    "waiting": "□",  # waits on you, an item, a day or an event
+    "running": "◐",  # half way: waits for something to finish
+    "to commit": "✚",
+    "to push": "↑",
+    "done": "✓",
+}
+"""Each mark's glyph, drawn in its colour wherever palace shows a status:
+the shape says what it waits on, so a status reads without its colour too,
+and no two share an outline (work/162). One cell wide, text not emoji.
+Waiting isn't ◇, which is the digest's line and DESK_MARK."""
+SAMPLE_GLYPH = "◌"
+"""A sample's mark, grey (_is_sample)."""
 FOLDER_MARKS = ("open", "ready", "waiting", "running", "to commit", "to push")
 # What `:status` can show, besides the marks: statuses without one.
 SCAN_MARKS = {"due": "⏳", "dead": "🤍"}
-"""What ~/projects/scan says of a work item, after its status mark: its
-wait is over, or the job it waits on died (which is due too, so only the
-skull shows)."""
+"""What ~/projects/scan says of a work item that wants you, after its status
+mark: it's your turn, or the job it waits on died (which is your turn too,
+so only the skull shows)."""
+TURN_WORDS = {"runner": "run", "checks": "check", "loop": "loop"}
+"""The word of a dim *run⏳*, for an item whose turn (read_work_scan) is a
+machine's, by who: it wants nothing of you, so a folder doesn't count it,
+`:status` has no such status, and a closed session doesn't hand on to it."""
+MACHINE_GLASS = "⏳"
+ACTS = ("decide", "veto", "pick")
+"""What the scan's `turn.act` says an item wants,
+each its own mark (work/130): *decide N❓*, an open Decide yours to
+answer; *veto 15:45⌛*, timed Decides picked for you at that instant
+unless you rule or hold one first, nobody's turn till then; *pick⏳*, dim,
+one due, which the runner's pass ticks."""
+HIDE_DECIDES = ("veto", "pick", "parked")
+"""The scan's marks under which an item's Decide lines aren't yours to
+answer now, so no ❓ counts them (decisions_of): timed (veto, pick), or
+parked by the project's maintenance mode."""
+GO_ALL = ":go all"
+"""The id of the Overview's heading of the items waiting on your go
+(go_summary, work/119): no note's, so a pick runs `:go all` and its
+cursor selects nothing."""
+WAITS = "⌛"
+"""After a work item's status mark, while the scan says its `after:` isn't
+over: what it waits on (read_work_waits), at most WAITS_SHOWN of them, a
+day as 10-20, an item as its number (… in another project), a count as
+1/50 (nothing when its target is 1), nothing for an event."""
+WAITS_SHOWN = 3
+PUSHED_BY = "← "
+"""After a done item's "to push", when no commit that keeps it blue is its
+own: the items whose commits they are (push_by), at most PUSHED_BY_SHOWN,
+each as its number (… in another project)."""
+PUSHED_BY_SHOWN = 2
 DROPPED = "\U0001F573️"
 """A dropped work item's mark, a hole, in the text's own colour: it isn't
 on the way to done, so it has no place in the rainbow."""
@@ -585,7 +1238,7 @@ DECIDE = "❓"
 """After a work item's status mark: how many decisions wait on you, its
 unticked `- [ ] Decide:` lines in Before (`:status decide` shows those)."""
 SESSION = ("#ffffff", "")
-"""The mark of a session on a project, rather than a work item: a white ✦,
+"""The mark of a session on a project, rather than a work item: a white STAR,
 in a dark theme, the text's own colour in a light one, where white
 wouldn't show. White isn't a status's colour, so it can't be read as one."""
 SOON_COLD = 15 * 60
@@ -595,8 +1248,18 @@ shorter, as the 5 minutes of overage."""
 COLD = "❄"
 """Before the timer of a session whose prompt cache has gone cold: answering
 it costs the whole conversation again, uncached."""
-STATUSES = (*MARKS, "doing", "dropped", *SCAN_MARKS, "decide")
+STATUSES = (*MARKS, "doing", "dropped", *SCAN_MARKS, "go", "after", "decide", "veto", "parked", "hidden")
+"""What `:status` shows: a mark or a status, or `hidden`, the done items
+List → Hide done items hides (work/165)."""
 WORK_ITEM = re.compile(r"(?:^|/)work/(\d+)-[^/]+(?<!-sample)\.md$")
+DESK = re.compile(r"^([^/]+)/work/README\.md$")
+"""A project's work/README.md, its desk (work/141): first in its work/
+folder, labelled desk, the note its session's STAR goes on unless it started on
+another, and its preview shows replica's rows for the project."""
+
+
+def _is_desk(note: Note) -> bool:
+    return bool(DESK.match(note.relpath))
 """A work item's path in the vault: <project>/work/NNN-name.md, but for a
 sample (SAMPLE)."""
 SAMPLE = re.compile(r"(?:^|/)work/\d+-[^/]+-sample\.md$")
@@ -620,6 +1283,18 @@ def _minutes_text(seconds: float) -> str:
     return _since_text(max(60, seconds - seconds % 60))
 
 
+def _session_key(what: Note | str) -> str:
+    """The key of the session on an Overview line's work item (its path)
+    or project (the key itself)."""
+    return str(what.path) if isinstance(what, Note) else what
+
+
+def _parked(entry: dict) -> bool:
+    """Whether an entry of the record is a session to carry on, one :pause
+    parked or a crash cut off, rather than one running."""
+    return bool(entry.get("paused") or entry.get("cut"))
+
+
 def _cache_look(cold: tuple[float, float] | None, now: float) -> str:
     """How a session's prompt cache stands, from claude.cold_at's (when it
     goes cold, its life): "warm", "soon" (within SOON_COLD of going cold)
@@ -628,10 +1303,6 @@ def _cache_look(cold: tuple[float, float] | None, now: float) -> str:
         return "warm"
     left = cold[0] - now
     return "cold" if left <= 0 else "soon" if left <= min(SOON_COLD, cold[1] / 4) else "warm"
-
-
-def _is_readme(note: Note) -> bool:
-    return note.path.name.casefold() == "readme.md"
 
 
 def _work_notes(notes: list[Note]) -> list[Note]:
@@ -645,16 +1316,50 @@ def _work_notes(notes: list[Note]) -> list[Note]:
 
 def _is_sample(note: Note) -> bool:
     return bool(SAMPLE.search(note.relpath))
+
+
+_ITEM_NUMBER = re.compile(r"^(?P<work>(?:.*/)?work)/(?P<number>\d+)-[^/]*\.md$")
+_ITEM_FOLDER = re.compile(r"^(?P<folder>(?:.*?/)?work/\d+)/")  # the outermost work/NNN/
+
+
+def _without_hidden_folders(shown: list[Note], before: list[Note]) -> list[Note]:
+    """`shown` less the notes in an item's attachments folder, `work/NNN/`
+    or below it, once Hide done items hid every item `work/NNN-*.md` of
+    `before` (two can share a number): the folder goes with its item. A
+    folder with no item of its number stays."""
+    def numbers(notes: list[Note]) -> set[str]:
+        return {f"{m['work']}/{m['number']}" for n in notes if (m := _ITEM_NUMBER.match(n.relpath))}
+    gone = numbers(before) - numbers(shown)
+    if not gone:
+        return shown
+    return [n for n in shown if not ((m := _ITEM_FOLDER.match(n.relpath)) and m["folder"] in gone)]
 OVERVIEW = {
     "asks": "Claude asks you something in its session",
     "dead": "the job it waits on died",
-    "due": "its wait is over",
+    "due": "your turn",
     "waiting": "waits for your answer",
     "ready": "waits for your go",
+    "veto": "yours to rule or hold before its instant, else picked for you",
     "running": "waits for something to finish",
+    "machine": "a machine takes it next",
     "live": "Claude has a session on it",
+    "cut": "a crash or hill-ops's end cut its session off: selecting it carries it on",
+    "paused": "its session is parked: selecting it carries it on",
+    "doing": "in progress",
+    "open": "open, without a plan yet",
+    "after": "waits on something not over yet",
 }
 """Why a work item is in the Overview, in hill-ops's panel, most pressing first."""
+QUIET = ("doing", "open", "after")
+"""The reasons that want nothing yet: their lines go below a rule, after
+the pressing ones, what you might pick up next, then what waits on a day,
+an item or an event (a `waiting` item with no decision for you)."""
+TOP_TIERS = (("session",), ("asks", "dead", "due", "waiting", "ready"), ("cut", "paused"), ("doing", "open"))
+"""The Overview's lines that want you, in the order a closed session hands
+the selection on (NotesScreen.select_top): a session waiting on you, an
+item that asks something of you, a session to carry on, then one to pick
+up; `running`, `machine`, `live` (at work) and `after` wait on something
+else."""
 # How many days an item stays in the list once all done or dropped
 # (settings: List → Hide done items); None keeps it.
 HIDE_DONE = {"never": None, "now": 0, "day": 1, "week": 7, "month": 30}
@@ -670,48 +1375,169 @@ class NotesTree(Tree[Note | None]):
     is the key tree's, not Tree's other way to open a folder."""
 
     BINDINGS = [Binding("space", "app.tree", show=False)]
+    COMPONENT_CLASSES = {"notes-tree--mark-hover"}
+    DEFAULT_CSS = """
+    NotesTree > .notes-tree--mark-hover { text-style: reverse; }
+    """
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.timed: set[TreeNode] = set()
         """The nodes that show a session's timer, redrawn every second."""
+        self.click_from: TreeNode | None = None
+        """The cursor's node before the last click on a line, until the
+        select it makes is handled (NotesScreen.note_selected)."""
+        self.mark_hover: tuple[TreeNode, str] | None = None
+        """The folder's arrow ("toggle") or project's box ("tick") under the
+        mouse, drawn highlighted so it's easier to aim at."""
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        meta = event.style.meta
+        node = self._get_node(meta.get("line", -1))
+        mark = "toggle" if meta.get("toggle") else "tick" if "tick" in meta else None
+        self._hover_mark((node, mark) if node is not None and mark else None)
+
+    def on_leave(self, event: events.Leave) -> None:
+        self._hover_mark(None)
+
+    def _hover_mark(self, hover: tuple[TreeNode, str] | None) -> None:
+        if hover == self.mark_hover:
+            return
+        for node in {pair[0] for pair in (self.mark_hover, hover) if pair}:
+            if self._tree_nodes.get(node.id) is node:
+                node.refresh()
+        self.mark_hover = hover
 
     def render_label(self, node: TreeNode, base_style: Style, style: Style) -> Text:
         """As Tree draws it, but the cursor's style goes under the label's
         own colours rather than over them, so a work item's mark keeps its
-        colour on the line under the cursor. A folder's line gets the white
-        ● of a session on its project when its label doesn't carry it, and
-        a line with a session's mark gets its timer at the right edge, when
-        there's room for it after the title (NotesScreen.line_session).
-        The zoom's separator is a rule across the list's whole width, in
-        the text's own colour, so it reads as a line and not as a gap."""
+        colour on the line under the cursor. Before a note's title go two
+        columns, its session's STAR and its dot (NotesScreen.line_left); a
+        folder's STAR takes the space after its arrow. At the right, ending at
+        the border, go the line's marks, packed, those that don't fit after
+        the title left out (NotesScreen.line_marks). The zoom's separator is
+        a rule across the list's whole width, in the text's own colour, so
+        it reads as a line and not as a gap."""
         if node.data is None and str(node.label) == ZOOM_SEPARATOR:
             width = self.scrollable_content_region.width - self._guide_width(node)
             text = Text(ZOOM_SEPARATOR[0] * max(width, len(ZOOM_SEPARATOR)))
             text.stylize_before(style)
             return text
         text = self._label(node, base_style)
-        line = getattr(self.screen, "line_session", None)
-        mark, clock = line(node) if line is not None else (None, None)
-        if mark is not None:
-            text.append_text(mark)
-        if clock is not None:
-            room = self.scrollable_content_region.width - self._guide_width(node) - text.cell_len
-            if room >= clock.cell_len + 2:
-                text.append(" " * (room - clock.cell_len))
-                text.append_text(clock)
-            self.timed.add(node)
+        marks = getattr(self.screen, "line_marks", None)
+        width = self.scrollable_content_region.width - self._guide_width(node)
+        if self._one_pane():
+            # The marks keep TITLE_KEEPS cells of the title, then the title
+            # gives way, cut with … (work/127).
+            right = marks(node, width - min(text.cell_len, TITLE_KEEPS) - 2)[0] if marks is not None else Text()
+            fits = width - (right.cell_len + 2 if right else 0)
+            if text.cell_len > fits:
+                text.truncate(max(fits, 1), overflow="ellipsis")
+        if marks is not None:
+            room = width - text.cell_len - 2
+            right, timed = marks(node, room)
+            if right:
+                text.append(" " * (room + 2 - right.cell_len))
+                text.append_text(right)
+            if timed:
+                self.timed.add(node)
         text.stylize_before(style)
+        if self.mark_hover and self.mark_hover[0] is node:
+            self._highlight_mark(text, self.mark_hover[1])
         return text
 
+    def _highlight_mark(self, text: Text, mark: str) -> None:
+        """Highlights the first character of the span that carries `mark` in
+        its meta: the arrow, or the box, without the space after it."""
+        for span in text.spans:
+            if isinstance(span.style, Style) and mark in span.style.meta:
+                text.stylize(self.get_component_rich_style("notes-tree--mark-hover"), span.start, span.start + 1)
+                return
+
     def _label(self, node: TreeNode, base_style: Style) -> Text:
-        return super().render_label(node, base_style, Style())
+        text = super().render_label(node, base_style, Style())
+        left = getattr(self.screen, "line_left", None)
+        if left is None:
+            return text
+        if (star := self.screen.folder_star(node)) is not None:
+            # In the space after the folder's arrow, as a note's STAR before its dot.
+            return text[:1] + star + text[2:] if text.plain[1:2] == " " else star + " " + text
+        return left(node) + text
+
+    def _on_click(self, event: events.Click) -> None:
+        """A click on a project's box ticks it (NotesScreen.action_tick), one
+        on *due⏳* or *go* opens the item's session (PalaceApp.open_session),
+        and one on 🤍 selects the item and shows why its job died
+        (NotesScreen.ask_job, work/122), and do nothing else; anywhere
+        else, as Tree does. Either way, hill-ops's event log hears of it, by
+        what it did, never on what: a tick, an open, a job asked or a toggle
+        from here, a select from PalaceApp.run_action, as a click."""
+        meta = event.style.meta
+        project = meta.get("tick")
+        tick = getattr(self.screen, "action_tick", None)
+        ticks = isinstance(project, str) and tick is not None
+        item = meta.get("open_session")
+        opens = isinstance(item, str) and hasattr(self.app, "open_session")
+        dead = meta.get("job_why")
+        ask_job = getattr(self.screen, "ask_job", None)
+        asks = isinstance(dead, str) and ask_job is not None
+        part = "Map" if isinstance(self, MapTree) else "List"  # the focus may still be another pane's
+        self.click_from = self.cursor_node if "line" in meta else None  # for note_selected (work/127)
+        if (used := getattr(self.app, "used", None)) is not None:
+            if ticks or opens or asks or meta.get("toggle"):
+                # The name as a literal, which tests/test_actions.py reads; the words
+                # differ only for a fold (its way), so a mark's click stands for all three.
+                used("tick" if ticks else "open_session" if opens else "job_why" if asks else "toggle_node",
+                     "click", part,
+                     **self._use_words("open_session" if ticks or opens or asks else "toggle_node", meta.get("line")))
+            elif "line" in meta:
+                self.app.clicked = part  # Tree's own _on_click runs select_cursor next
+            else:  # below the lines: a click that hit nothing (hill-ops work/057)
+                used("nothing", "click", part, on="blank")
+        if ticks or opens or asks:
+            event.prevent_default()
+            event.stop()
+            if ticks:
+                tick(project)
+            elif opens:
+                self.app.open_session(item)
+            else:
+                ask_job(dead)
+
+    def on_mouse_scroll_down(self, _event: events.MouseScrollDown) -> None:
+        self._wheel("scroll_down")
+
+    def on_mouse_scroll_up(self, _event: events.MouseScrollUp) -> None:
+        self._wheel("scroll_up")
+
+    def _wheel(self, action: str) -> None:
+        """The wheel scrolls without an action, so hill-ops's event log hears
+        of it from here."""
+        if (used := getattr(self.app, "used", None)) is not None:
+            used(action, "wheel", "Map" if isinstance(self, MapTree) else "List", **self._use_words(action))
+
+    def _use_words(self, action: str, line: Any = None) -> dict[str, Any]:
+        """The list's words for a use (NotesScreen.use_words) on the line
+        clicked, before the click acts on it; none in the map."""
+        words = getattr(self.screen, "use_words", None)
+        if isinstance(self, MapTree) or words is None:
+            return {}
+        return words(action, self.get_node_at_line(line) if isinstance(line, int) else None)
 
     def get_label_width(self, node: TreeNode) -> int:
-        """The label's width without the timer, which only takes the room
-        left, so that it never makes the list scroll sideways; the zoom's
-        separator counts as its label, for the same reason."""
-        return self._label(node, Style()).cell_len
+        """The label's width with its left columns but without the marks at
+        the right, which only take the room left, so that they never make
+        the list scroll sideways; the zoom's separator counts as its label,
+        for the same reason."""
+        width = self._label(node, Style()).cell_len
+        if self._one_pane():  # cut at the border (render_label)
+            width = min(width, max(self.scrollable_content_region.width - self._guide_width(node), 1))
+        return width
+
+    def _one_pane(self) -> bool:
+        """Whether hill-ops shows one pane at a time (PalaceApp.layout_mode):
+        then a line keeps to the list's width. Never in the map."""
+        return getattr(self.app, "one_pane", False) and not isinstance(self, MapTree)
 
     def _guide_width(self, node: TreeNode) -> int:
         depth = 0
@@ -808,6 +1634,17 @@ class Prompt(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class GoLine(Static):
+    """The list's line under its top line that sums up the items waiting
+    on your go (NotesScreen.go_summary, work/119): a click runs `:go all`
+    (PalaceApp.go_line_clicked)."""
+
+    def _on_click(self, event: events.Click) -> None:
+        event.stop()
+        if (go := getattr(self.app, "go_line_clicked", None)) is not None:
+            go()
+
+
 class NotesScreen(Screen):
     """The notes list (or the links map) over the calendar, and the
     preview. The part with the focus has a lighter background and its key
@@ -815,7 +1652,7 @@ class NotesScreen(Screen):
     Hover)."""
 
     DEFAULT_CSS = """
-    #header { height: 1; background: $panel; color: $text-muted; padding: 0 1; text-wrap: nowrap; text-overflow: ellipsis; }
+    #header, #go-line { height: 1; background: $panel; color: $text-muted; padding: 0 1; text-wrap: nowrap; text-overflow: ellipsis; }
     #left { width: 1fr; }
     #list-pane { height: 1fr; }
     #calendar-pane { height: auto; border-top: solid $panel; }
@@ -827,8 +1664,9 @@ class NotesScreen(Screen):
     #preview-title { height: auto; padding: 0 1; background: $boost; }
     #preview-scroll { height: 1fr; padding: 0 1; }
     #preview { margin: 0; }
+    #preview-job, #preview-desk { height: auto; margin-bottom: 1; }
     .-hidden { display: none; }
-    """ + f".pane:focus-within {{ {FOCUSED} }}\n"
+    """ + FRONTMATTER_CSS + SCREEN_CSS + f".pane:focus-within {{ {FOCUSED} }}\n"
 
     BINDINGS = [
         Binding("n", "new_note", "New"),
@@ -842,6 +1680,7 @@ class NotesScreen(Screen):
         Binding("m", "toggle_map", show=False),
         Binding("w", "work", show=False),
         Binding("z", "zoom", show=False),
+        Binding("t", "tick", show=False),
         Binding("g", "map_here", show=False),
         Binding("h", "map_home", show=False),
         Binding("exclamation_mark", "app.shell", show=False),
@@ -850,24 +1689,61 @@ class NotesScreen(Screen):
     def __init__(self) -> None:
         super().__init__()
         self.notes: list[Note] = []
+        self._desk: tuple[tuple, dict[str, Path | None]] = ((), {})
+        self._carried: tuple[tuple, dict[str, str]] = ((), {})
+        self._sight: tuple[tuple, tuple[set[str], set[Path]]] = ((), (set(), set()))
+        self._held: tuple[tuple, dict[Path, dict]] = ((), {})
+        self._carried_apart: tuple[tuple, dict[str, dict]] = ((), {})
+        self._item_sessions: dict[Path, tuple[datetime, str | None]] = {}
+        """Each work item's `session:`, by its path, with the note's
+        `modified` it was read at, so a tick reads only the items that changed."""
         self.place: dict = {}
+        """Where palace is, as last written to PLACE."""
         self.started_as: dict[str, str | None] = {}
         """Each live session's item's mark when palace first saw it run:
         one that turns ready or running since has handed off (park_reason)."""
         self.done_states: dict[Path, str] = {}
-        """How far each done work item has got in git (done_states)."""
+        """How far each done or dropped work item has got in git (done_states)."""
+        self.push_commits: dict[Path, list[Commit]] = {}
+        """The commits not pushed yet to each done or dropped work item (to_push)."""
         self.scan: dict[Path, str] = {}
+        self.turns: dict[Path, dict] = {}
         """What ~/projects/scan says of work items (read_work_scan)."""
+        self.contracts: dict[Path, dict] = {}
+        """The scan's loop contract of each item (read_work_contracts, work/132)."""
+        self.waits: dict[Path, tuple[Wait, ...]] = {}
+        """What the scan says each work item waits on (read_work_waits)."""
         self.sync: dict = {}
         """What ~/projects/sync couldn't do (read_sync), for the Overview."""
+        self.replica: list[dict] = []
+        """replica's wake reports not read yet (unread_replica), oldest first."""
+        self.replica_items: dict[str, str] = {}
+        """The item of each row the Overview's replica group shows, by the
+        row's id (replica_lines)."""
+        self.replica_shown: dict[str, list[str]] = {}
+        """The keys of the rows the Overview's replica groups drew, by
+        report id (_shown), for the report-read rows (work/137)."""
+        self.job_shown: tuple[str, dict] | None = None
+        self.desk_shown: tuple[str, list[dict]] = ("", [])
+        """The item whose 🤍 was clicked and what the preview shows of its
+        job (job.view, then its host's answer), while it stays selected
+        (ask_job, work/122)."""
         self.commit_days: dict[Path, date] = {}
         """The day of the last commit to each done or dropped item without a
         `since:` (last_commits), while Hide done items waits a while."""
         self.work_filter: str | None = None
         """Which work items the list shows: "progress" for those in
-        progress, a status or a mark, or None for all notes."""
+        progress, a status or a mark, "hidden" (work/165), or None for all notes."""
+        self.hidden_done = 0
+        """How many work items List → Hide done items hides from the whole
+        list, for the top line (work/165); counted as the list is built."""
         self.git_roots: dict[Path, Path | None] = {}
-        """Where palace is, as last written to PLACE."""
+        self.git_sign: tuple | None = None
+        """What the vault and its repositories looked like when poll_git
+        last ran git; while they look the same, it doesn't run it again."""
+        self.rescanned: tuple | None = None
+        """The change (rescan_sign) poll_git last ran the scan for."""
+        self.scanning = threading.Lock()
         self.placed = False
         """Whether palace has moved to where it starts: until then, the
         cursor on the list's first line isn't where you are."""
@@ -880,9 +1756,12 @@ class NotesScreen(Screen):
         self.recent_projects: list[str] = []
         """The projects selected in this hill-ops instance, newest first
         (RECENT_PROJECTS); the first ones label hill-ops's instance."""
-        self.zoom: list[list[str]] | None = None
-        """The projects `z` zoomed the list on, by group (zoom_groups), kept
-        for the hill-ops instance; None for the whole list."""
+        self.ticks: list[list[str]] = []
+        """The projects ticked into the zoom, by group (tick_groups), in the
+        order they were ticked, kept for the hill-ops instance."""
+        self.zoom_on = False
+        """Whether `z` zoomed the list, kept with the ticks; only `z` changes
+        it, so a zoom with nothing ticked stays on."""
         self.vault_stamp: tuple | None = None
         self.graph = LinkGraph([])
         self.projects: list[str] = []
@@ -894,6 +1773,9 @@ class NotesScreen(Screen):
         """The note the links map starts from; None while showing the list."""
         self.collapsed: set[str] = set()
         """Folders closed in the list (kept in palace's settings)."""
+        self.zoom_open: list[str] = []
+        """The projects open in the zoom when `z` last turned it off, which
+        `z` opens again (kept in hill-ops's instance, with the ticks)."""
         self.map_open: set[tuple] = set()
         self.map_closed: set[tuple] = set()
         """Map branches opened or closed by hand, by their path from the root."""
@@ -913,8 +1795,16 @@ class NotesScreen(Screen):
     def vault(self) -> Vault:
         return self.app.vault
 
+    def on_click(self, event: events.Click) -> None:
+        """A click on the top line that no chip on it took (a chip's stops
+        it before here): a click that hit nothing, for hill-ops's event log
+        (hill-ops work/057)."""
+        if getattr(event.widget, "id", None) == "header" and (used := getattr(self.app, "used", None)) is not None:
+            used("nothing", "click", "List", on="header")
+
     def compose(self) -> ComposeResult:
         yield Static(id="header")
+        yield GoLine(id="go-line")
         with Horizontal():
             with Vertical(id="left"):
                 with Vertical(id="list-pane", classes="pane"):
@@ -927,8 +1817,13 @@ class NotesScreen(Screen):
                     yield Keyline(*self.pane_keys(CALENDAR_KEYS), id="calendar-keys")
             with Vertical(id="preview-pane", classes="pane"):
                 yield Static(id="preview-title")
+                with VerticalScroll(id="preview-frontmatter", classes="-hidden"):
+                    yield Static(id="preview-meta")
                 with VerticalScroll(id="preview-scroll"):
+                    yield Static(id="preview-desk", classes="-hidden")
+                    yield Static(id="preview-job", classes="-hidden")
                     yield Markdown(id="preview")
+                    yield Static(id="preview-screen", classes="-hidden")
                 yield Keyline(*self.pane_keys(PREVIEW_KEYS), id="preview-keys")
 
     def on_mount(self) -> None:
@@ -946,15 +1841,21 @@ class NotesScreen(Screen):
         self.session = session
         recent = session.get("recent")
         self.recent_projects = [p for p in recent if isinstance(p, str)] if isinstance(recent, list) else []
-        zoom = session.get("zoom")
-        if isinstance(zoom, list) and zoom and all(isinstance(g, list) and all(isinstance(p, str) for p in g) for g in zoom):
-            self.zoom = zoom
+        # Until 2026-10-10 the session kept only the zoom, which was the ticks,
+        # and until 2026-10-28 whether it was on was whether it kept a zoom.
+        zoom = _groups(session.get("zoom"))
+        self.ticks = _groups(session.get("ticks")) or zoom or []
+        on = session.get("zoom_on")
+        self.zoom_on = on if isinstance(on, bool) else bool(zoom) and bool(self.ticks)
+        opened = session.get("open")
+        self.zoom_open = [p for p in opened if isinstance(p, str)] if isinstance(opened, list) else []
         if self.vault.root.is_dir():
             notes = _work_notes(self.vault.notes())
-            done = [note.path for note in notes if note.status == "done"]
-            self.done_states = done_states(done, self.git_roots)
+            done = [note.path for note in notes if note.status in FINISHED]
+            self.push_commits = to_push(done, self.git_roots)
+            self.done_states = done_states(done, self.git_roots, self.push_commits)
             self.commit_days = last_commits(self.undated(notes), self.git_roots)
-        self.scan, self.sync = self.read_scripts()
+        self.scan, self.turns, self.waits, self.sync, self.replica, self.contracts = self.read_scripts()
         self.reload(select=select)
         tree.focus()
         root = next((n for n in self.notes if n.relpath == place.get("map")), None)
@@ -985,34 +1886,136 @@ class NotesScreen(Screen):
         self.wrap_done()  # an item may have handed off, such as turned ready
 
     def poll_git(self) -> None:
-        """Look, off the screen's thread, how far done work items have got
-        in git, when those without a `since:` were last committed, and what
-        the scan says of them; if that changed, show it."""
-        paths = [note.path for note in self.notes if note.status == "done"]
+        """Look, off the screen's thread, how far done or dropped work items
+        have got in git, when those without a `since:` were last committed,
+        and what the scan says of them; if that changed, show it. Also
+        whether the items of sessions parked without their item written
+        back have been committed since (unwritten)."""
+        paths = [note.path for note in self.notes if note.status in FINISHED]
         undated = self.undated(self.notes)
-        self.run_worker(lambda: self._poll_git(paths, undated), thread=True, group="git", exclusive=True, exit_on_error=False)
+        unwritten = self.unwritten()
+        self.run_worker(lambda: self._poll_git(paths, undated, unwritten), thread=True, group="git", exclusive=True,
+                        exit_on_error=False)
 
-    def _poll_git(self, paths: list[Path], undated: list[Path]) -> None:
-        states = done_states(paths, self.git_roots)
-        days = last_commits(undated, self.git_roots)
-        scan, sync = self.read_scripts()
-        if states != self.done_states or days != self.commit_days or scan != self.scan or sync != self.sync:
-            self.app.call_from_thread(self._git_changed, states, days, scan, sync)
+    def _poll_git(self, paths: list[Path], undated: list[Path], unwritten: dict[Path, float]) -> None:
+        sign = self._git_sign(paths, [*undated, *unwritten])
+        written: list[str] = []
+        if sign is None or sign != self.git_sign:
+            pushes = to_push(paths, self.git_roots)
+            states = done_states(paths, self.git_roots, pushes)
+            days = last_commits(undated, self.git_roots)
+            written = [str(path) for path, at in last_commit_times(list(unwritten), self.git_roots).items()
+                       if at > unwritten[path]]
+            self.git_sign = sign
+        else:  # nothing changed that git would see (work item 060)
+            states, pushes, days = self.done_states, self.push_commits, self.commit_days
+        if written:
+            self.app.call_from_thread(self.written_back, written)
+        self._rescan()
+        if self.app.stopping.is_set():  # palace is exiting: nothing more to show
+            return
+        scan, turns, waits, sync, replica, contracts = self.read_scripts()
+        if (states != self.done_states or pushes != self.push_commits or days != self.commit_days
+                or scan != self.scan or turns != self.turns or waits != self.waits or sync != self.sync
+                or replica != self.replica or contracts != self.contracts):
+            self.app.call_from_thread(self._git_changed, states, pushes, days, scan, turns, waits, sync, replica,
+                                      contracts)
 
-    def read_scripts(self) -> tuple[dict[Path, str], dict]:
-        """What the scan and the sync say (read_work_scan, read_sync), from
-        those of SCRIPTS the folder has; nothing from one it doesn't."""
+    def _git_sign(self, paths: list[Path], undated: list[Path]) -> tuple | None:
+        """The vault's stamp, the items asked about and their repositories'
+        git stamps; None while a repository isn't known yet or its stamp
+        can't vouch for it."""
+        folders = {path.parent for path in [*paths, *undated]}
+        if not folders <= self.git_roots.keys():
+            return None
+        stamps = []
+        for root in sorted({self.git_roots[f] for f in folders} - {None}):
+            if (stamp := git_stamp(root)) is None:
+                return None
+            stamps.append(stamp)
+        return self.vault_stamp, tuple(paths), tuple(undated), tuple(stamps)
+
+    def _rescan(self) -> None:
+        """Run the folder's scan again, here off the screen's thread, when a
+        work item or its job changed since it last ran (rescan_sign), so its
+        marks follow at once rather than at the next sync. Once per change,
+        and one scan at a time; what it says is in its file."""
+        root = self.vault.root
+        if "scan" not in scripts(root):
+            return
+        sign = rescan_sign(root, _work_scan())
+        if sign is None or sign == self.rescanned or not self.scanning.acquire(blocking=False):
+            return
+        try:
+            self.rescanned = sign
+            _run_stoppable([str(root / "scan")], root, self.app.stopping)  # stopped as palace exits
+        finally:
+            self.scanning.release()
+
+    def read_scripts(self) -> tuple[dict[Path, str], dict[Path, dict], dict[Path, tuple[Wait, ...]], dict, list[dict],
+                                    dict[Path, dict]]:
+        """What the scan and the sync say (read_work_scan, read_work_turns,
+        read_work_waits, read_sync), from those of SCRIPTS the folder has;
+        nothing from one it doesn't. Where it has `scan`, replica's unread
+        reports too (unread_replica), and last each item's loop contract
+        (read_work_contracts)."""
         have = scripts(self.vault.root)
-        return (read_work_scan(self.vault.root) if "scan" in have else {},
-                read_sync() if "sync" in have else {})
+        state = _work_scan() if "scan" in have else {}
+        return (read_work_scan(self.vault.root, state), read_work_turns(self.vault.root, state),
+                read_work_waits(self.vault.root, state), read_sync() if "sync" in have else {},
+                unread_replica(read_replica()) if "scan" in have else [], read_work_contracts(self.vault.root, state))
 
-    def _git_changed(self, states: dict[Path, str], days: dict[Path, date], scan: dict[Path, str], sync: dict) -> None:
+    def _git_changed(self, states: dict[Path, str], pushes: dict[Path, list[Commit]], days: dict[Path, date],
+                     scan: dict[Path, str], turns: dict[Path, dict], waits: dict[Path, tuple[Wait, ...]],
+                     sync: dict, replica: list[dict], contracts: dict[Path, dict]) -> None:
+        self.replica = replica
         self.done_states = states
+        shown = self.current
+        changed = shown is not None and (pushes.get(shown.path) != self.push_commits.get(shown.path)
+                                         or contracts.get(shown.path.resolve()) != self.contracts.get(shown.path.resolve()))
+        self.contracts = contracts
+        self.push_commits = pushes
         self.commit_days = days
         self.scan = scan
+        self.turns = turns
+        self.waits = waits
         self.sync = sync
         self.reload(quiet=True)
+        # The preview's heading names the commits to push and the contract (note_info).
+        if changed and self.current is not None and self.current.path == shown.path:
+            self.show_preview(self.current)
         self.wrap_done()
+
+    def unwritten(self) -> dict[Path, float]:
+        """The items of the sessions parked while their item wasn't written
+        back (`written` False), with when they were parked: a commit since
+        means it has been (written_back)."""
+        return {Path(key): entry["paused"] for key, entry in self.app.paused.items()
+                if entry.get("written") is False and isinstance(entry.get("paused"), (int, float))}
+
+    def written_back(self, keys: list[str]) -> None:
+        """The items of these parked sessions were committed after they
+        were parked: their help no longer says to look at them first."""
+        for key in keys:
+            if (entry := self.app.paused.get(key)) is not None:
+                self.app.paused[key] = entry | {"written": True}
+        self.reload(quiet=True)
+
+    def unpark_finished(self) -> None:
+        """Take the sessions parked on an item finished (done or dropped,
+        and pushed) out of those to carry on: palace offers no session
+        there (claude_done), so none would run there again to take their
+        place (work item 106). One a crash cut off stays while its old
+        program may still run, as its help is where palace says so: until
+        look_cut has looked, and while it runs. keep_record writes the
+        record without them."""
+        notes = {str(note.path): note for note in self.notes}
+        for key, entry in list(self.app.paused.items()):
+            if (note := notes.get(key)) is None or not self.finished(note):
+                continue
+            if entry.get("cut") and (not self.app.cut_looked or key in self.app.cut_running):
+                continue
+            del self.app.paused[key]
 
     def undated(self, notes: list[Note]) -> list[Path]:
         """Done or dropped items without a `since:`, while Hide done items
@@ -1027,9 +2030,11 @@ class NotesScreen(Screen):
         return self.app.pref(key, default)
 
     def apply_settings(self) -> None:
-        self.query_one("#calendar-pane").set_class(not self.pref(("notes", "calendar"), True), "-hidden")
-        # Inside hill-ops, the preview is a pane of its own, once it has joined.
-        shown = self.pref(("notes", "preview"), True) and self.app.side_pane("preview") is None
+        one = getattr(self.app, "one_pane", False)  # one pane at a time: the list alone (work/127)
+        self.query_one("#calendar-pane").set_class(one or not self.pref(("notes", "calendar"), True), "-hidden")
+        # Inside hill-ops, the preview is a pane of its own, once it has joined;
+        # one pane at a time, it has its tab.
+        shown = self.pref(("notes", "preview"), True) and self.app.side_pane("preview") is None and not one
         self.query_one("#preview-pane").set_class(not shown, "-hidden")
         self.query_one(ActivityCalendar).set_weeks(self.pref(("notes", "weeks"), 16))
 
@@ -1051,6 +2056,11 @@ class NotesScreen(Screen):
         except (StoreError, OSError) as e:
             self.notify(f"Not saved: {e}", severity="error")
             self.app.report("a setting wasn't saved")
+            return
+        # One of the profile's settings, changed here and not in hill-ops's panel:
+        # tell hill-ops's event log (`setting`, hill-ops work/057).
+        if (group := _setting_groups().get(key)) is not None and getattr(self.app, "client", None) is not None:
+            self.app.client.send("setting", group=group, key=list(key), value=value)
 
     # -- the vault --
 
@@ -1112,6 +2122,53 @@ class NotesScreen(Screen):
         return bool(self.search_text) or self.day is not None or self.work_filter is not None
 
     @property
+    def zoom(self) -> list[list[str]] | None:
+        """The projects `z` zoomed the list on, by group: the ticks, then
+        each project with a session in Claude's pane that isn't ticked, by
+        name, while the session runs; perhaps none. None for the whole
+        list."""
+        if not self.zoom_on:
+            return None
+        groups = list(self.ticks)
+        for project in self._session_projects():
+            if not any(project in group for group in groups):
+                groups = tick_groups(groups, project, self.projects)
+        return groups
+
+    def zoom_projects(self) -> set[str]:
+        """The projects in the zoom (`zoom`), none while it's off."""
+        return {project for group in self.zoom or [] for project in group}
+
+    def fold_left(self, before: set[str]) -> None:
+        """Fold the projects that were in the zoom, `before`, and have left
+        it as their last session ended or parked, as unzooming folds them
+        (work/112). On a note in one, the cursor goes to its folder, as
+        selecting the note would open it again."""
+        left = (before - self.zoom_projects()) & set(self.projects)
+        if not left - self.collapsed:
+            return
+        self.collapsed |= left
+        self.save_collapsed()
+        item = self.current_item
+        here = project_of(item.path if isinstance(item, Folder) else
+                          self.current.relpath if self.current else None, self.vault.root)
+        self.rebuild(here if here in left else None)
+
+    def _session_projects(self) -> list[str]:
+        """The projects with a session in Claude's pane, on a work item in
+        one or on its folder, by name; one on ~/projects itself has none."""
+        root = self.vault.root.resolve()
+        found = set()
+        for key in self.app.sessions:
+            try:
+                relpath = Path(key).resolve().relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if (project := project_of(relpath, self.vault.root)) in self.projects:
+                found.add(project)
+        return sorted(found, key=str.casefold)
+
+    @property
     def zoomed(self) -> set[str] | None:
         """The projects the list zooms on (`z`); None for the whole list,
         and while filtering, which looks in the whole folder."""
@@ -1136,6 +2193,9 @@ class NotesScreen(Screen):
 
     def visible_notes(self) -> list[Note]:
         notes = self.notes
+        days = HIDE_DONE.get(self.pref(("notes", "hide_done"), "never"))
+        hidden = set() if days is None else {n.path for n in notes if self.long_done(n, days)}
+        self.hidden_done = len(hidden)
         if self.search_text:
             needle = self.search_text.casefold()
             notes = [n for n in notes if needle in n.title.casefold()]
@@ -1143,12 +2203,15 @@ class NotesScreen(Screen):
             notes = [n for n in notes if n.modified.date() == self.day]
         if self.work_filter == "progress":
             notes = [n for n in notes if self.mark(n) in FOLDER_MARKS]
+        elif self.work_filter == "hidden":
+            notes = [n for n in notes if n.path in hidden]
         elif self.work_filter is not None:
             notes = [n for n in notes if not _is_sample(n)
-                     and self.work_filter in (self.mark(n), n.status, self.scan_mark(n), "decide" if n.decisions else None)]
-        days = HIDE_DONE.get(self.pref(("notes", "hide_done"), "never"))
-        if days is not None and not self.filtering:
-            notes = [n for n in notes if not self.long_done(n, days)]
+                     and self.work_filter in (self.mark(n), n.status, self.scan_mark(n),
+                                              "after" if self.waits_of(n) else None,
+                                              "decide" if self.decisions_of(n) else None)]
+        if hidden and not self.filtering:
+            notes = _without_hidden_folders([n for n in notes if n.path not in hidden], notes)
         zoomed = self.zoomed
         if zoomed is not None and self.zoom_style == "only":
             notes = [n for n in notes if not n.folder or n.folder.split("/")[0] in zoomed]
@@ -1178,14 +2241,14 @@ class NotesScreen(Screen):
         if not filtering:
             # Every project, even one without notes yet (n writes its first).
             folders.update(self.projects)
-        # Zoomed (z), only the projects zoomed on, or those first, most
-        # recent first, then a separator and the rest.
+        # Zoomed (z), only the projects zoomed on, or those first, by name
+        # as the rest are, then a separator and the rest.
         zoomed = self.zoomed
         top: list[str] = []
         if zoomed is not None and self.zoom_style == "only":
             folders = {f for f in folders if f.split("/")[0] in zoomed}
         elif zoomed is not None:
-            top = [p for group in self.zoom or [] for p in group if p in folders]
+            top = sorted((p for group in self.zoom or [] for p in group if p in folders), key=str.casefold)
         target = None
         # Work items marked by how far they've got, and how many each folder
         # holds of those still in progress, so a closed folder shows it.
@@ -1193,20 +2256,25 @@ class NotesScreen(Screen):
         held: dict[str, Counter[str]] = {}
         for note in notes:
             for mark in (self.mark(note), self.scan_mark(note)):
-                if mark in FOLDER_MARKS or mark in SCAN_MARKS:
+                if mark in FOLDER_MARKS or mark in SCAN_MARKS or mark == "veto":
                     folder = note.folder
                     while folder:
                         held.setdefault(folder, Counter())[mark] += 1
                         folder = folder.rpartition("/")[0]
             folder = note.folder
-            while note.decisions and folder and not _is_sample(note):
-                held.setdefault(folder, Counter())["decide"] += note.decisions
+            while (decides := self.decisions_of(note)) and folder and not _is_sample(note):
+                held.setdefault(folder, Counter())["decide"] += decides
                 folder = folder.rpartition("/")[0]
         # A project's repo ~/projects/sync couldn't fetch or pull, said
         # short: its note up to the colon ("not pulled", "fetch failed").
         stuck: dict[str, list[str]] = {}
         for repo, why in self.sync.get("stuck", []) if self.sync else []:
             stuck.setdefault(repo, []).append(why.partition(":")[0])
+
+        # One pane at a time, a folder's counts drop their words (□2 for
+        # *□ 2 waiting*): the glyph and its colour say which (work/127, 162).
+        short = getattr(self.app, "one_pane", False)
+        chosen = self.ticked()
 
         def add(node: TreeNode, folder: str) -> None:
             nonlocal target
@@ -1219,17 +2287,34 @@ class NotesScreen(Screen):
                     node.add_leaf(Text(ZOOM_SEPARATOR), data=None)
                     continue
                 empty = not any(f == sub or f.startswith(sub + "/") for f in by_folder)
-                label = Text(sub.rpartition("/")[2] + "/", style="dim" if empty else "bold")
+                label = Text()
+                if not folder:
+                    # A project's box: ticked in the zoom or not; a click ticks it.
+                    # With some ticked, the others' names go dim: set aside,
+                    # their marks in colour still (work/152).
+                    ticked = sub in chosen
+                    label.append(f"{TICKED if ticked else UNTICKED} ",
+                                 style=Style(bold=ticked, dim=not ticked, meta={"tick": sub}))
+                aside = not folder and bool(chosen) and sub not in chosen
+                label.append(sub.rpartition("/")[2] + "/", style="dim" if empty or aside else "bold")
                 if empty:
                     label.append("  no notes", style="dim italic")
+                gap = "  "
                 for status in FOLDER_MARKS:
                     if count := held.get(sub, Counter())[status]:
-                        label.append(f"  ● {count} {status}", style=marks[status])
+                        label.append(f"{gap}{GLYPHS[status]}{count}" if short else f"  {GLYPHS[status]} {count} {status}", style=marks[status])
+                        gap = " " if short else gap
                 for scanned, sign in SCAN_MARKS.items():
                     if count := held.get(sub, Counter())[scanned]:
-                        label.append(f"  {sign} {count} {scanned}", style="bold")
+                        label.append(f"{gap}{sign}{count}" if short else f"  {sign} {count} {scanned}", style="bold")
+                        gap = " " if short else gap
+                if count := held.get(sub, Counter())["veto"]:
+                    label.append(f"{gap}{WAITS}{count}" if short else f"  {WAITS} {count} veto",
+                                 style=marks["waiting"])
+                    gap = " " if short else gap
                 if count := held.get(sub, Counter())["decide"]:
-                    label.append(f"  {DECIDE} {count} decide", style=marks["waiting"])
+                    label.append(f"{gap}{DECIDE}{count}" if short else f"  {DECIDE} {count} decide",
+                                 style=marks["waiting"])
                 if sub in stuck:
                     label.append(f"  ⚠ {', '.join(stuck[sub])}", style=marks["waiting"])
                 shown = filtering or sub not in self.collapsed
@@ -1237,9 +2322,9 @@ class NotesScreen(Screen):
                 if sub == select:
                     target = branch
                 add(branch, sub)
-            for note in by_folder.get(folder, []):
-                label = Text(note.title)
-                label.append_text(self.mark_text(note, marks))
+            for note in sorted(by_folder.get(folder, []), key=lambda note: not _is_desk(note)):
+                # A project's work/README.md first, as its desk (work/141).
+                label = Text("desk", style="bold") if _is_desk(note) else Text(note.title)
                 if note.tags:
                     label.append("  " + " ".join(f"#{t}" for t in note.tags), style="dim")
                 leaf = node.add_leaf(label, data=note)
@@ -1250,7 +2335,10 @@ class NotesScreen(Screen):
         if not notes and (filtering or not self.projects):
             tree.root.add_leaf(Text(self.empty_message(), style="dim"), data=None)
         tree.root.expand()
-        self.call_after_refresh(self._move_cursor, target, None if preview else scroll)
+        # A note asked for that the list no longer shows (Hide done items, a
+        # filter): the cursor goes elsewhere on its own, so Claude's pane stays.
+        lost = bool(select) and target is None and any(n.relpath == select for n in self.notes)
+        self.call_after_refresh(self._move_cursor, target, None if preview else scroll, lost)
         self.update_keys()
 
     def mark_styles(self) -> dict[str, str]:
@@ -1269,79 +2357,583 @@ class NotesScreen(Screen):
         return note.status if note.status in MARKS else None
 
     def scan_mark(self, note: Note) -> str | None:
-        """"due" or "dead" (SCAN_MARKS) when ~/projects/scan says the item's
-        wait is over, or the job it waits on died; else None."""
-        return self.scan.get(note.path.resolve()) if self.scan else None
+        """What the scan says of the item (read_work_scan), once what only
+        palace knows is taken in: with a session live on it, the turn is
+        that session's, so STAR says it and this is None, but for a dead job.
+        A `ready` item waiting for your go (_awaits_go) is "go", not "due":
+        nothing is over, it just waits for you (work/115); an idle session
+        on it waits for you too, so "go" stays, and goes only while Claude
+        answers or asks."""
+        if not self.scan or (scanned := self.scan.get(note.path.resolve())) is None:
+            return None
+        session = self.app.sessions.get(str(note.path))
+        if scanned == "due" and self._awaits_go(note):
+            return "go" if session in (None, "", "idle") else None
+        return None if scanned != "dead" and session else scanned
 
-    def mark_text(self, note: Note, styles: dict[str, str] | None = None) -> Text:
-        """A work item's marks, after its title: its status mark (DROPPED
-        for one dropped), then ⏳
-        or 🤍 when the scan says it's due, or its job died, then ❓N for
-        the decisions that wait on you, then ✦ while
-        Claude's pane has a session on it (✦ asks, in waiting's colour,
-        while Claude asks you something there). A sample's are grey, after
-        *sample*: *● sample · waiting ❓1*."""
-        text = Text()
-        styles = styles or self.mark_styles()
+    def decisions_of(self, note: Note) -> int:
+        """How many decisions wait on you, for ❓: the note's own unticked
+        Decide lines, so a tick in palace clears one at once, but none
+        while the scan says they aren't yours to answer now (HIDE_DECIDES:
+        timed, or parked), live session or not (work/130)."""
+        if not note.decisions:
+            return 0
+        scanned = self.scan.get(note.path.resolve()) if self.scan else None
+        return 0 if scanned in HIDE_DECIDES else note.decisions
+
+    def veto_at(self, note: Note) -> str:
+        """The instant a vetoable item's timed Decide is picked for you, the
+        scan's `turn.at`, as palace shows an instant (15:45 today, else
+        11-20 15:45); empty where the scan gives none."""
+        turn = self.turns.get(note.path.resolve()) or {}
+        if not (at := str(turn.get("at") or "")):
+            return ""
+        shown = _wait_day(at, short=True)
+        today = f"{datetime.now():%m-%d} "
+        return shown.removeprefix(today)
+
+    def _meta(self, note: Note) -> dict:
+        """The item's frontmatter, read now; {} if it can't be."""
+        try:
+            return note.read()[0]
+        except OSError:
+            return {}
+
+    def _awaits_go(self, note: Note) -> bool:
+        """Whether the scan's `ready`, yours, is the row that waits for your
+        go: neither `go:` given, nor `loop:` (a loop's stopped driver or a
+        hold the runner keeps is yours, and *due⏳*). Read only for what the
+        scan has made yours, so a line costs a file only for those. A scan
+        without `turn` says nothing of this."""
+        turn = self.turns.get(note.path.resolve())
+        if note.status != "ready" or not turn or turn.get("who") != "pierre":
+            return False
+        meta = self._meta(note)
+        return not meta.get("go") and "loop" not in meta
+
+    def go_day(self, note: Note) -> str | None:
+        """The day of a `ready` item's `go:`, while it hasn't come: the scan
+        says nobody's turn; else None."""
+        turn = self.turns.get(note.path.resolve())
+        if note.status != "ready" or not turn or turn.get("who") != "nobody":
+            return None
+        go = self._meta(note).get("go")
+        return str(go) if go else None
+
+    def turn_words(self, note: Note) -> str | None:
+        """Why it's this turn, in the scan's words, and whose scan said so
+        when another machine's did, for the Overview's help; else None."""
+        turn = self.turns.get(note.path.resolve())
+        if not turn or not (why := str(turn.get("why") or "")):
+            return None
+        return f"{why} ({turn['from']}'s scan)" if turn.get("from") else why
+
+    def where_of(self, note: Note) -> str | None:
+        """The machine a work item's go is taken on, the scan's `turn.where`
+        (its `host:`, else its project's Home);
+        None where the scan gives none, an item that didn't parse."""
+        turn = self.turns.get(note.path.resolve())
+        where = turn.get("where") if turn else None
+        return str(where) if where else None
+
+    def goes_here(self, note: Note) -> bool:
+        """Whether a work item's go is this machine's: its `where`, or none
+        known, which shows it as this machine's rather than hide it."""
+        return (where := self.where_of(note)) is None or where == this_host()
+
+    def go_awaits(self, note: Note) -> bool:
+        """Whether the item waits on your go, given with :go (work/118): its
+        *due⏳* or *go* shows, and palace reads it as ready, running or
+        waiting itself. The scan makes an item it can't parse your turn
+        (hill 116's unquoted `next: Nothing: done.`), and a go would claim
+        a done item doing."""
+        return bool(WORK_ITEM.search(note.relpath)) and note.status in ("ready", "running", "waiting") \
+            and self.scan_mark(note) in ("due", "go")
+
+    def ticked(self) -> set[str]:
+        """The projects ticked, by group, that the vault still has: a tick
+        left on one archived since counts for nothing (work/152)."""
+        return {p for group in self.ticks for p in group} & set(self.projects)
+
+    def in_ticked(self, note: Note) -> bool:
+        """Whether `:go all` takes the note (work/152): its project is
+        ticked, or none is."""
+        chosen = self.ticked()
+        return not chosen or project_of(note.relpath, self.vault.root) in chosen
+
+    def go_summary(self) -> list[tuple[str, str]] | None:
+        """The items waiting on your go (go_awaits) summed up in a line, as
+        spans of `(text, style)`, for the list's line under its top line and
+        the Overview's heading of their group (work/119): this machine's
+        (goes_here) by kind, *ready* for *go* and *due* for *due⏳*, then each
+        other machine's, then the parked sessions `:go all` resumes
+        (resume_items, work/121), and `:go all` when it would give one
+        (go_items) or resume one:
+        *go: 3 here (2 ready, 1 due) · 1 on server · 2 parked · :go all*.
+        Every such item counts, those whose session puts them among the
+        Overview's first too; the zoom narrows nothing. With some projects
+        ticked, the totals stay whole and `:go all` carries how many of
+        them it takes, those in the ticked projects (work/152): *:go all 2*.
+        None with none waiting and none parked."""
+        here, there = Counter(), Counter()
+        parked = len(self.resume_items(everywhere=True))
+        takes = len(self.go_items()) + len(self.resume_items())
+        for note in self.notes:
+            if not self.go_awaits(note):
+                continue
+            if self.goes_here(note):
+                here["ready" if self.scan_mark(note) == "go" else "due"] += 1
+            else:
+                there[self.where_of(note)] += 1
+        if not here and not there and not parked:
+            return None
+        parts = []
+        if here:
+            kinds = ", ".join(f"{here[kind]} {kind}" for kind in ("ready", "due") if here[kind])
+            parts.append(f"{here.total()} here ({kinds})")
+        parts += [f"{count} on {where}" for where, count in sorted(there.items())]
+        if parked:
+            parts.append(f"{parked} parked")
+        if takes:
+            parts.append(f"{GO_ALL} {takes}" if self.ticked() else GO_ALL)
+        return [("go", self.mark_styles()["ready"]), (": " + " · ".join(parts), "")]
+
+    def go_items(self, everywhere: bool = False) -> list[Note]:
+        """The items `:go all` gives the go to: those waiting on your go
+        whose `where` is this machine, in the list's order, in the ticked
+        projects (in_ticked) unless `everywhere`."""
+        return [note for note in self.notes if self.go_awaits(note) and self.where_of(note) == this_host()
+                and (everywhere or self.in_ticked(note))]
+
+    def resume_awaits(self, note: Note) -> bool:
+        """Whether `:go all` resumes the item's session (work/121): palace
+        parked it on this machine (`=`: :pause, :restart all, or ended with
+        a `next:` to do), none runs there now, and the item is `doing`, so
+        it's the session's to carry on, written back or not. Not one parked
+        asking you (resuming puts the question back in front of you), nor
+        an item waiting on your answer, nor a session on a project."""
+        entry = self.app.paused.get(str(note.path))
+        return entry is not None and not entry.get("cut") and not entry.get("asking") \
+            and bool(WORK_ITEM.search(note.relpath)) and note.status == "doing" \
+            and not self.app.sessions.get(str(note.path))
+
+    def resume_items(self, everywhere: bool = False) -> list[Note]:
+        """The items whose parked session `:go all` resumes, in the list's
+        order, in the ticked projects (in_ticked) unless `everywhere`."""
+        return [note for note in self.notes if self.resume_awaits(note) and (everywhere or self.in_ticked(note))]
+
+    def cut_awaits(self, note: Note) -> bool:
+        """Whether `:resume all` brings the item's session back: a crash or
+        hill-ops's end cut it off (`!`), none runs there now, and its old
+        program doesn't run either (selecting that one offers to stop it
+        first)."""
+        key = str(note.path)
+        entry = self.app.paused.get(key)
+        return entry is not None and bool(entry.get("cut")) and bool(WORK_ITEM.search(note.relpath)) \
+            and not self.app.sessions.get(key) and key not in self.app.cut_running
+
+    def cut_items(self) -> list[Note]:
+        """The items whose cut-off session `:resume all` brings back, in the list's order."""
+        return [note for note in self.notes if self.cut_awaits(note)]
+
+    def waits_of(self, note: Note) -> tuple[Wait, ...]:
+        """What the scan says a work item waits on (read_work_waits), but
+        for an event while it has decisions for you: that's taken as
+        their answer, which ❓ already shows."""
         if _is_sample(note):
-            text.append("  ● sample" + (f" · {note.status}" if note.status else "")
-                        + (f" {DECIDE}{note.decisions}" if note.decisions else ""), style="dim")
+            return ()
+        waits = self.waits.get(note.path.resolve(), ()) if self.waits else ()
+        if day := self.go_day(note):
+            waits = (("day", day), *waits)
+        return tuple(w for w in waits if w[0] != "event") if self.decisions_of(note) else waits
+
+    def _wait_item(self, note: Note, other: Path) -> tuple[str, str]:
+        """Another item `note` waits on: its number if in the same project,
+        else …, for the mark; with its project, else, for the Overview."""
+        number = WORK_ITEM.search(other.as_posix()).group(1)
+        if other.parent.parent == note.path.resolve().parent.parent:
+            return number, number
+        try:
+            project = other.parent.parent.relative_to(self.vault.root.resolve()).as_posix()
+        except ValueError:
+            project = other.parent.parent.name
+        return "…", f"{project} {number}"
+
+    def wait_mark(self, note: Note) -> str | None:
+        """The Overview's ⌛ (WAITS) for what a work item waits on, else None."""
+        said = self.wait_said(note)
+        return None if said is None else WAITS + said
+
+    def wait_said(self, note: Note) -> str | None:
+        """What a work item waits on, for its ⌛ (WAITS): *049*, *10-20*,
+        *1/50*, *061 062 063 +1*, empty for an event; None when it waits on
+        nothing."""
+        if not (waits := self.waits_of(note)):
+            return None
+        shown: list[str] = []
+        for kind, value in waits:
+            said = _wait_day(value, short=True) if kind == "day" else \
+                self._wait_item(note, value)[0] if kind == "item" else \
+                value.said() if kind == "count" else None
+            if said is not None and said not in shown:
+                shown.append(said)
+        more = len(shown) - WAITS_SHOWN
+        if more > 0:
+            shown = [*shown[:WAITS_SHOWN], f"+{more}"]
+        return " ".join(shown)
+
+    def push_by(self, note: Note) -> list[str]:
+        """The work items whose commits, not pushed yet, keep a done item
+        "to push" when none is its own, as _wait_item names them for the
+        list: 008, or … in another project; none otherwise."""
+        commits = self.push_commits.get(note.path, []) if self.mark(note) == "to push" else []
+        if not commits or any(not commit.by for commit in commits):
+            return []
+        shown: list[str] = []
+        for commit in commits:
+            for other in commit.by:
+                if (said := self._wait_item(note, other)[0]) not in shown:
+                    shown.append(said)
+        return shown
+
+    def push_mark(self, note: Note) -> str | None:
+        """The list's ← (PUSHED_BY) after "to push", for the items whose
+        commits keep a done item blue (push_by), else None."""
+        if not (shown := self.push_by(note)):
+            return None
+        more = len(shown) - PUSHED_BY_SHOWN
+        if more > 0:
+            shown = [*shown[:PUSHED_BY_SHOWN], f"+{more}"]
+        return PUSHED_BY + " ".join(shown)
+
+    def push_lines(self, note: Note) -> list[dict[str, str]]:
+        """The commits not pushed yet that keep a done item "to push", for
+        the preview's heading: each one's SHA, subject and the items that
+        made it, but this one (008, or beta 008 in another project)."""
+        if self.mark(note) != "to push":
+            return []
+        return [{"sha": commit.sha, "subject": commit.subject,
+                 "by": ", ".join(self._wait_item(note, other)[1] for other in commit.by)}
+                for commit in self.push_commits.get(note.path, [])]
+
+    def wait_words(self, note: Note) -> str | None:
+        """What a work item waits on, for the Overview's help: *Waits until
+        2026-10-20, on 049, for a Timeshift restore*."""
+        if not (waits := self.waits_of(note)):
+            return None
+        words = [f"until {_wait_day(value)}" if kind == "day"
+                 else f"on {self._wait_item(note, value)[1]}" if kind == "item"
+                 else f"for {value.echo}" if kind == "count"
+                 else f"for {value}" for kind, value in waits]
+        return "Waits " + ", ".join(words)
+
+    def wait_order(self, note: Note) -> tuple[int, str]:
+        """Where an item that waits goes in the Overview, below the rule:
+        the soonest day first, then those without one."""
+        days = sorted(str(value) for kind, value in self.waits_of(note) if kind == "day")
+        return (0, days[0]) if days else (1, "")
+
+    @staticmethod
+    def _line_note(node: TreeNode) -> Note | None:
+        """The note a line of the list or the map is for, if any."""
+        if isinstance(node.data, MapItem):
+            return node.data.note if node.data.kind == "note" else None
+        return node.data if isinstance(node.data, Note) else None
+
+    def line_left(self, node: TreeNode) -> Text:
+        """The two columns before a note's title, and a space, so that
+        titles line up and read as the Overview's do (STAR□ title): STAR
+        while Claude's pane has a session on it (session_star), then a work
+        item's status glyph in its colour (GLYPHS; SAMPLE_GLYPH grey for a sample, DROPPED
+        for one dropped); a blank for each that isn't there. Nothing for a
+        line that isn't a note's."""
+        if (note := self._line_note(node)) is None:
+            return Text()
+        key = self._session_key(note)
+        text = Text()
+        if key is not None:
+            text.append_text(self.session_star(key))  # its style stays its own
+        elif (held := self.held_items().get(note.path)) is not None:
+            text.append_text(self.apart_mark(held))
+        else:
+            text.append(self.app.parked_mark(str(note.path)) or " ", style="bold dim")
+        if _is_sample(note):
+            text.append(SAMPLE_GLYPH, style="dim")
         elif mark := self.mark(note):
-            text.append(f"  ● {mark}", style=styles[mark])
-        elif note.status == "dropped":
-            text.append(f"  {DROPPED} dropped")
-        if scanned := self.scan_mark(note):
-            text.append(f" {SCAN_MARKS[scanned]}")
-        if note.decisions and not _is_sample(note):
-            text.append(f" {DECIDE}{note.decisions}", style=styles["waiting"])
-        if state := self.app.sessions.get(str(note.path)):
-            text.append(" ✦ asks" if state == "asks" else " ✦",
-                        style=styles["waiting"] if state == "asks" else "bold" if state == "answering" else "dim")
-        elif (key := self.readme_session(note)) is not None:
-            text.append_text(self.session_mark(key, styles))
+            text.append(GLYPHS[mark], style=self.mark_styles()[mark])
+        else:
+            text.append(DROPPED if note.status == "dropped" else " ")
+        text.append(" ")
         return text
 
-    def readme_session(self, note: Note) -> str | None:
-        """The session on the project whose README `note` is, if any."""
-        if not _is_readme(note) or WORK_ITEM.search(note.relpath):
-            return None
-        return self.app.project_sessions.get(note.path.parent.resolve())
+    def line_marks(self, node: TreeNode, room: int | None = None) -> tuple[Text, bool]:
+        """The marks at the right of a line, packed, one space apart, and
+        whether a session's timer is among them. Left to right: *sample* or
+        a done item's *← 049* (push_mark), the timer of the session whose STAR
+        the line shows (line_session), *N❓* for the decisions that wait on
+        you, and the hourglass, last so that hourglasses line up at the
+        border: 🤍 when the scan says its job died, *due⏳* when it's your
+        turn (due in the ready red, so it shows, and a click opens its
+        session), *go* when it waits for your go (the same, no hourglass:
+        nothing is over), *decide N❓* for an open Decide yours to answer,
+        in the place of *N❓* (the same click), *veto 15:45⌛* for timed
+        Decides picked for you at that instant (the same click), *run⏳*,
+        *pick⏳* and the like, dim, when it's a machine's, *parked*, dim,
+        else what it waits on and ⌛ (*049⌛*, wait_said) (work/130). When they take
+        more than `room` cells, they give way in that order, the
+        hourglass's own mark last."""
+        note = self._line_note(node)
+        styles = self.mark_styles()
+        marks: list[tuple[int, Text, bool]] = []  # rank (the lowest gives way first), mark, glued to the next
+        if note is not None:
+            if _is_sample(note):
+                marks.append((0, Text("sample", style="dim"), False))
+            elif push := self.push_mark(note):
+                marks.append((0, Text(push, style=styles[self.mark(note)]), False))
+        clock = self.line_session(node)
+        if clock is not None:
+            marks.append((1, clock, False))
+        if note is not None and (unread := self.desk_unread(note)):  # work/141
+            marks.append((4, Text(f"{unread}{DESK_MARK}", style=styles["waiting"]), False))
+        if note is not None:
+            scanned = self.scan_mark(note)
+            decides = self.decisions_of(note)
+            if decides and scanned != "decide":
+                marks.append((2, Text(f"{decides}{DECIDE}",
+                                      style="dim" if _is_sample(note) else styles["waiting"]), False))
+            if scanned == "decide":  # a tick since the scan leaves none: nothing to say
+                if decides:
+                    opens = Style(meta={"open_session": str(note.path)})
+                    marks.append((3, Text("decide", style=Style.parse(styles["ready"]) + opens), False))
+                    marks.append((4, Text(f"{decides}{DECIDE}", style=Style.parse(styles["ready"]) + opens), False))
+            elif scanned == "veto":
+                opens = Style(meta={"open_session": str(note.path)})
+                marks.append((3, Text("veto", style=Style.parse(styles["waiting"]) + opens), False))
+                marks.append((4, Text(f"{self.veto_at(note)}{WAITS}", style=Style.parse(styles["waiting"]) + opens),
+                              False))
+            elif scanned == "parked":
+                marks.append((4, Text("parked", style="dim italic"), False))
+            elif scanned:
+                if scanned == "due":
+                    opens = Style(meta={"open_session": str(note.path)})
+                    marks.append((3, Text("due", style=Style.parse(styles["ready"]) + opens), True))
+                    marks.append((4, Text(SCAN_MARKS[scanned], style=opens), False))
+                elif scanned == "go":
+                    opens = Style(meta={"open_session": str(note.path)})
+                    marks.append((4, Text("go", style=Style.parse(styles["ready"]) + opens), False))
+                elif scanned in SCAN_MARKS:  # 🤍: a click shows why its job died (work/122)
+                    marks.append((4, Text(SCAN_MARKS[scanned], style=Style(meta={"job_why": str(note.path)})), False))
+                else:  # a machine's: run, check, loop, pick
+                    marks.append((3, Text(scanned, style="dim"), True))
+                    marks.append((4, Text(MACHINE_GLASS, style="dim"), False))
+            elif (said := self.wait_said(note)) is not None:
+                if said:
+                    marks.append((3, Text(said), True))
+                marks.append((4, Text(WAITS), False))
 
-    def session_mark(self, key: str, styles: dict[str, str] | None = None) -> Text:
-        """A session's white ✦ (SESSION): dim while idle, bright while
-        Claude answers, *✦ asks* in waiting's colour while it asks."""
+        def width() -> int:
+            return sum(mark.cell_len + (not glued) for _, mark, glued in marks) - 1
+
+        while marks and room is not None and width() > room:
+            marks.remove(min(marks, key=lambda m: m[0]))
+        text = Text()
+        for i, (_, mark, glued) in enumerate(marks):
+            text.append_text(mark)
+            if not glued and i < len(marks) - 1:
+                text.append(" ")
+        return text, any(mark is clock for _, mark, _ in marks)
+
+    def desk_targets(self) -> dict[str, Path | None]:
+        """Where each session on a project has its white STAR: the note it was
+        started on (App.desk_notes), else the project's README; None for
+        neither, as when that note has gone, and the folder's line has it."""
+        sign = (id(self.notes), self.vault_stamp, tuple(self.app.project_sessions.items()),
+                tuple(self.app.desk_notes.items()))
+        if self._desk[0] != sign:
+            paths = {n.path.resolve() for n in self.notes if not WORK_ITEM.search(n.relpath)}
+            targets: dict[str, Path | None] = {}
+            for folder, key in self.app.project_sessions.items():
+                note = self.app.desk_notes.get(key)
+                targets[key] = note if note in paths else next(
+                    (p for p in paths if p.parent == folder / "work" and p.name == "README.md"),
+                    next((p for p in paths if p.parent == folder and p.name.casefold() == "readme.md"), None))
+            self._desk = sign, targets
+        return self._desk[1]
+
+    def desk_session(self, note: Note) -> str | None:
+        """The session on a project whose white STAR `note` has, if any."""
+        if WORK_ITEM.search(note.relpath):
+            return None
+        path = note.path.resolve()
+        return next((key for key, target in self.desk_targets().items() if target == path), None)
+
+    def carried(self) -> dict[str, str]:
+        """The session whose STAR each folder's line has, by the folder's path:
+        one on a project with no note to show it on, on the project's line,
+        and one whose own line is out of sight, hidden by a filter or under
+        a closed folder, on the deepest folder line in sight above it, so
+        that it stays in sight. Of several, the one that most needs you:
+        one that asks, then one at work, then the longest idle."""
+        tree = self.query_one("#notes", NotesTree)
+        targets = self.desk_targets()
+        sign = (id(tree.root), tree._updates, tuple(self.app.sessions.items()),
+                tuple(self.app.session_since.items()), tuple(targets.items()))
+        if self._carried[0] != sign:
+            root = self.vault.root.resolve()
+            folders, notes = self._in_sight()
+            starts: dict[str, str] = {}
+            for key in self.app.sessions:
+                if key in targets or WORK_ITEM.search(key):
+                    own = targets.get(key) if key in targets else Path(key).resolve()
+                else:
+                    continue
+                if own in notes:
+                    continue
+                try:  # its note's folder, or with none, the project's own line
+                    folder = (own.parent if own is not None else Path(key).resolve()).relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                while folder not in ("", ".") and folder not in folders:
+                    folder = folder.rpartition("/")[0]
+                if folder in folders:
+                    starts[key] = folder
+            need = lambda key: ({"asks": 0, "answering": 1}.get(self.app.sessions[key], 2),
+                                self.app.session_since.get(key, float("inf")))
+            lines: dict[str, str] = {}
+            for key in sorted(starts, key=need):
+                lines.setdefault(starts[key], key)
+            self._carried = sign, lines
+        return self._carried[1]
+
+    def _in_sight(self) -> tuple[set[str], set[Path]]:
+        """The folders and the notes whose lines are in sight in the list:
+        under no closed folder, and not hidden by a filter."""
+        tree = self.query_one("#notes", NotesTree)
+        sign = (id(tree.root), tree._updates)
+        if self._sight[0] != sign:
+            folders: set[str] = set()
+            notes: set[Path] = set()
+            stack = [tree.root]
+            while stack:
+                for child in (node := stack.pop()).children:
+                    if isinstance(child.data, Folder):
+                        folders.add(child.data.path)
+                    elif isinstance(child.data, Note):
+                        notes.add(child.data.path.resolve())
+                    if child.is_expanded:
+                        stack.append(child)
+            self._sight = sign, (folders, notes)
+        return self._sight[1]
+
+    def _item_session(self, note: Note) -> str | None:
+        """A work item's `session:`, read again only once its note changed."""
+        seen = self._item_sessions.get(note.path)
+        if seen is None or seen[0] != note.modified:
+            seen = note.modified, item_session(str(note.path))
+            self._item_sessions[note.path] = seen
+        return seen[1]
+
+    def held_items(self) -> dict[Path, dict]:
+        """The work items whose `session:` is live on this machine in a
+        program palace didn't start (PalaceApp.live_apart), by path, each
+        with that session ({id, name, status}): their APART. Each item's
+        `session:` is read once, and again once its note changes."""
+        live = self.app.live_apart
+        if not live:
+            return {}
+        sign = (id(self.notes), tuple(sorted((sid, info["status"]) for sid, info in live.items())))
+        if self._held[0] != sign:
+            held = {}
+            for note in self.notes:
+                if WORK_ITEM.search(note.relpath) and (session := self._item_session(note)) in live:
+                    held[note.path] = live[session]
+            self._held = sign, held
+        return self._held[1]
+
+    def apart_mark(self, held: dict) -> Text:
+        """APART for a session palace didn't start, held by `held`: bold,
+        dim while it's idle, bright while busy."""
+        return Text(APART, style="bold" if held.get("status") == "busy" else "bold dim")
+
+    def carried_apart(self) -> dict[str, dict]:
+        """The APART each folder's line has, by the folder's path, as
+        carried does a STAR: one whose item's line is out of sight goes on
+        the deepest folder line in sight above it; of several, a busy one."""
+        held = self.held_items()
+        if not held:
+            return {}
+        tree = self.query_one("#notes", NotesTree)
+        sign = (id(tree.root), tree._updates, tuple(sorted((str(p), info["status"]) for p, info in held.items())))
+        if self._carried_apart[0] != sign:
+            root = self.vault.root.resolve()
+            folders, notes = self._in_sight()
+            lines: dict[str, dict] = {}
+            for path, info in held.items():
+                own = path.resolve()
+                if own in notes:
+                    continue
+                try:
+                    folder = own.parent.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                while folder not in ("", ".") and folder not in folders:
+                    folder = folder.rpartition("/")[0]
+                if folder in folders and (folder not in lines or info.get("status") == "busy"):
+                    lines[folder] = info
+            self._carried_apart = sign, lines
+        return self._carried_apart[1]
+
+    def _session_key(self, note: Note) -> str | None:
+        """The session whose STAR `note`'s line shows: a work item's own, or a
+        project's (desk_session)."""
+        if WORK_ITEM.search(note.relpath):
+            return str(note.path) if str(note.path) in self.app.sessions else None
+        return self.desk_session(note)
+
+    def session_star(self, key: str) -> Text:
+        """A session's STAR, one column, bold: dim while idle, bright while
+        Claude answers, in waiting's colour while it asks; white (SESSION)
+        for a session on a project rather than a work item."""
         state = self.app.sessions.get(key)
         if state == "asks":
-            return Text(" ✦ asks", style=(styles or self.mark_styles())["waiting"])
-        colour = SESSION[0] if self.app.current_theme.dark else SESSION[1]
-        return Text(" ✦", style=f"{'bold' if state == 'answering' else 'dim'} {colour}".strip())
+            return Text(STAR, style=f"bold {self.mark_styles()['waiting']}")
+        colour = "" if key not in self.app.project_sessions.values() else \
+            SESSION[0] if self.app.current_theme.dark else SESSION[1]
+        return Text(STAR, style=f"bold{'' if state == 'answering' else ' dim'} {colour}".strip())
 
-    def line_session(self, node: TreeNode) -> tuple[Text | None, Text | None]:
-        """For a line of the list or the map: the white ✦ its label doesn't
-        carry, a folder's, and the timer of the session whose mark it
-        shows. A project's session marks its README, else its folder
-        line, which shows it too while the folder is closed, so it stays
-        in sight; a work item's, its own line (✦)."""
-        data = node.data.note if isinstance(node.data, MapItem) else node.data
-        key, mark = None, None
-        if isinstance(data, Note):
-            key = str(data.path) if WORK_ITEM.search(data.relpath) and str(data.path) in self.app.sessions \
-                else self.readme_session(data)
-        elif isinstance(data, Folder) and self.app.project_sessions:
-            key = self.app.project_sessions.get((self.vault.root / data.path).resolve())
-            readme = any(isinstance(child.data, Note) and _is_readme(child.data) for child in node.children)
-            if key is not None and node.is_expanded and readme:
-                key = None
-            if key is not None:
-                mark = self.session_mark(key)
-        if key is None:
-            return None, None
+    def _line_key(self, node: TreeNode) -> str | None:
+        """The session whose STAR a line of the list or the map shows. A
+        project's session marks the note it was started on, else its
+        README, else its folder line; a work item's, its own line. One
+        whose line is out of sight has it on the deepest folder line in
+        sight above it (carried)."""
+        if (note := self._line_note(node)) is not None:
+            return self._session_key(note)
+        if isinstance(node.data, Folder) and self.app.sessions:
+            return self.carried().get(node.data.path)
+        return None
+
+    def folder_star(self, node: TreeNode) -> Text | None:
+        """A folder line's STAR (_line_key), else its APART (carried_apart),
+        else None."""
+        if not isinstance(node.data, Folder):
+            return None
+        if (key := self._line_key(node)) is not None:
+            return self.session_star(key)
+        if (held := self.carried_apart().get(node.data.path)) is not None:
+            return self.apart_mark(held)
+        return None
+
+    def line_session(self, node: TreeNode) -> Text | None:
+        """The timer of the session whose STAR a line shows, while it's idle or
+        asks; else None."""
+        if (key := self._line_key(node)) is None:
+            return None
         since = self.app.session_since.get(key)
-        state = self.app.sessions.get(key)
-        if since is None or state not in ("idle", "asks"):
-            return mark, None
+        if since is None or self.app.sessions.get(key) not in ("idle", "asks"):
+            return None
         text, style = self.timer(key, _since_text(time.time() - since))
-        return mark, Text(text, style=style)
+        return Text(text, style=style)
 
     def timer(self, key: str, shown: str) -> tuple[str, str]:
         """Session `key`'s timer, `shown`, and its style, by how its prompt
@@ -1358,30 +2950,63 @@ class NotesScreen(Screen):
 
     def overview_reason(self, note: Note) -> str | None:
         """Why a work item is in the Overview (a key of OVERVIEW): Claude
-        asks something in its session, its job died, its wait is over, it
-        waits on you or on a job, or it has a live session; else None."""
+        asks something in its session, its job died, it's your turn, a
+        machine's, it waits on you or on a job, it has a live session, or
+        it's doing or open, or waits on a day, an item or an event (`after`:
+        `waiting` with a wait not over and no decision for you, or `ready`
+        with its `go:` day to come); else None. The scan's act says which
+        (work/130): *decide* waits for your answer, *veto* is yours to rule
+        before its instant, *pick* a machine's, and a parked item isn't
+        listed but for a live session."""
         if not WORK_ITEM.search(note.relpath):
             return None
         session = self.app.sessions.get(str(note.path))
         if session == "asks":
             return "asks"
-        if scanned := self.scan_mark(note):
-            return scanned
+        if not session and (entry := self.app.paused.get(str(note.path))) is not None:
+            return "cut" if entry.get("cut") else "paused"
+        if self.scan and self.scan.get(note.path.resolve()) == "parked":  # nobody's: in maintenance (work/130)
+            return "live" if session else None
+        if (scanned := self.scan_mark(note)) == "go":
+            return "ready"
+        if scanned == "decide":
+            return "waiting" if self.decisions_of(note) else None
+        if scanned == "veto":
+            return "veto"
+        if scanned:
+            return "machine" if scanned not in SCAN_MARKS else scanned
+        if (note.status == "waiting" and not self.decisions_of(note) and self.waits_of(note)) or self.go_day(note):
+            return "live" if session else "after"
         if note.status in ("waiting", "ready", "running"):
             return note.status
-        return "live" if session else None
+        if session:
+            return "live"
+        return note.status if note.status in QUIET else None
 
     def overview(self) -> dict:
         """palace's overview for hill-ops's panel: a line per work item that
         wants something (OVERVIEW), and per session on a project, the most
         pressing first, with its marks as in the list; its help says why
-        it's there and its `next:`. Zoomed (`z`), it shows only the zoomed
+        it's there and its `next:`. The lines with a session come first,
+        on any project, zoomed or not, the longest wait first (wait_since),
+        then a separator. Zoomed (`z`), the rest shows only the zoomed
         projects' lines, or puts them first above a separator (List → Zoom
-        style); the sync's lines come first either way."""
+        style); the sync's lines come before them either way, then replica's
+        unread reports (replica_lines, id REPLICA), then the items
+        waiting on your go (go_awaits), zoomed or not, under their heading
+        (go_summary, id GO_ALL), this machine's first, the other's dim
+        (go_line), then the parked sessions `:go all` resumes, with their
+        dim `=` (resume_awaits, work/121), above a separator. Below a separator
+        come the items doing, then open (QUIET), oldest `since:` first,
+        then those that wait on a day, an item or an event, soonest day
+        first; zoomed, only the zoomed projects', and its focus, for the strip's
+        Claude, names them, so it picks what's next among them."""
         styles = self.mark_styles()
         order = list(OVERVIEW)
-        listed = [(reason, note.relpath, note.relpath.split("/")[0], note) for note in self.notes
-                  if (reason := self.overview_reason(note)) is not None]
+        listed, quiet = [], []
+        for note in self.notes:
+            if (reason := self.overview_reason(note)) is not None:
+                (quiet if reason in QUIET else listed).append((reason, note.relpath, note.relpath.split("/")[0], note))
         for folder, key in self.app.project_sessions.items():
             try:
                 project = folder.relative_to(self.vault.root.resolve()).as_posix()
@@ -1390,80 +3015,209 @@ class NotesScreen(Screen):
             project = "" if project == "." else project
             reason = "asks" if self.app.sessions.get(key) == "asks" else "live"
             listed.append((reason, f"{project}/", project.split("/")[0], key))
-        listed.sort(key=lambda entry: (order.index(entry[0]), *self.cold_order(entry[3]), entry[1]))
+        for key, entry in self.app.paused.items():
+            if WORK_ITEM.search(key) or key in self.app.sessions or not Path(key).is_dir():
+                continue
+            try:
+                project = Path(key).resolve().relative_to(self.vault.root.resolve()).as_posix()
+            except ValueError:
+                continue
+            project = "" if project == "." else project
+            listed.append(("cut" if entry.get("cut") else "paused", f"{project}/", project.split("/")[0], key))
+        listed.sort(key=lambda entry: (order.index(entry[0]), entry[1]))
+        # The parked sessions :go all resumes join your go (work/121), after its items.
+        resumes = [entry for entry in listed if isinstance(entry[3], Note) and self.resume_awaits(entry[3])]
+        listed = [entry for entry in listed if entry not in resumes]
+        # The sessions come first, zoomed or not, the longest wait first,
+        # then those a crash cut off, then those :pause parked, the first
+        # parked first.
+        active = sorted((entry for entry in listed if self.app.sessions.get(_session_key(entry[3]))),
+                        key=lambda entry: self.wait_since(entry[3]))
+        parked = lambda entry: self.app.paused[_session_key(entry[3])]
+        active += sorted((entry for entry in listed if entry[0] in ("cut", "paused")),
+                         key=lambda entry: (order.index(entry[0]), parked(entry).get("paused") or 0))
+        listed = [entry for entry in listed if entry not in active]
+        # Those waiting on your go (work/118), this machine's first, then
+        # the other's, dim; zoomed or not.
+        go = sorted((entry for entry in listed if isinstance(entry[3], Note) and self.go_awaits(entry[3])),
+                    key=lambda entry: (not self.goes_here(entry[3]), order.index(entry[0]), entry[1]))
+        listed = [entry for entry in listed if entry not in go]
         lines = []
         for reason, _, _, what in listed:
             lines.append(self.overview_line(reason, what, styles) if isinstance(what, Note)
                          else self.project_line(reason, what, styles))
         where = _overview_where("scan" in scripts(self.vault.root))
+        quiet.sort(key=lambda entry: (order.index(entry[0]), self.wait_order(entry[3]) if entry[0] == "after"
+                                      else (0, str(entry[3].since or date.max)), entry[1]))
         if self.zoom is not None:
             zoomed = {project for group in self.zoom for project in group}
+            quiet = [entry for entry in quiet if entry[2] in zoomed]
             mine = [line for line, entry in zip(lines, listed) if entry[2] in zoomed]
             rest = [line for line, entry in zip(lines, listed) if entry[2] not in zoomed]
             if self.zoom_style == "only":
-                # The folder's own session stays, as the notes at its top do.
-                lines = mine + [line for line, entry in zip(lines, listed) if entry[2] == ""]
+                rest = []
                 head, _, tail = where.partition("; ")
                 where = f"{head}; zoomed on {len(self.zoom)}" + (f"; {tail}" if tail else "")
-            else:
-                lines = mine + ([{"separator": True}] if rest else []) + rest
-        return {"title": "Overview", "where": where, "verb": "select", "lines": self.sync_lines(styles) + lines,
-                "empty": "No work item waits on you, is running or has a session, nor has a project one."}
+        else:
+            mine, rest = lines, []
+        go_lines = [self.go_line(reason, note, styles) for reason, _, _, note in go + resumes]
+        if (summary := self.go_summary()) is not None:
+            gives = GO_ALL in summary[-1][0]
+            scope = " in the ticked projects" if self.ticked() else ""
+            go_lines.insert(0, {"id": GO_ALL, "text": [list(span) for span in summary],
+                                "help": "The items waiting on your go, here and on the other machine, and the "
+                                        "sessions parked here on items doing. " +
+                                        (f"Picking this line runs :go all, which asks first and takes only those"
+                                         f"{scope}." if gives and scope else
+                                         "Picking this line runs :go all, which asks first." if gives else
+                                         f"None in the ticked projects is homed on {this_host()} or parked there, "
+                                         f"so a go is given one at a time." if scope else
+                                         f"None is homed on {this_host()}, so a go is given one at a time.")})
+        self.replica_items, self.replica_shown = {}, {}
+        groups = {
+            "sessions": [self.overview_line(reason, what, styles) if isinstance(what, Note)
+                         else self.project_line(reason, what, styles) for reason, _, _, what in active],
+            "sync": self.sync_lines(styles), "replica": self.replica_lines(styles),
+            "replica digest": self.digest_lines(styles), "your go": go_lines, "items": mine, "other projects": rest,
+            "later": [self.overview_line(r, note, styles) for r, _, _, note in quiet],
+        }
+        lines = [line for label in OVERVIEW_GROUPS if groups[label]
+                 for line in [{"separator": True, "label": label}, *groups[label]]]
+        overview = {"title": "Overview", "where": where, "verb": "select", "lines": lines,
+                    "empty": "No work item waits on you, is running, in progress or has a session, nor has a project one."}
+        if self.zoom is not None:
+            overview["focus"] = "zoomed on " + (", ".join(sorted((project for group in self.zoom for project in group),
+                                                                 key=str.casefold)) or "nothing")
+        return overview
 
-    def cold_order(self, what: Note | str) -> tuple[int, float]:
-        """Where a line of the Overview goes among those of its reason: a
-        session still warm, the soonest to go cold first, then the lines
-        without a timer, then those gone cold."""
-        key = str(what.path) if isinstance(what, Note) else what
-        cold = self.app.session_cold.get(key)
-        if cold is None or self.app.sessions.get(key) not in ("idle", "asks"):
-            return 1, 0.0
-        return (0, cold[0]) if cold[0] > time.time() else (2, 0.0)
+    def wait_since(self, what: Note | str) -> tuple[int, float]:
+        """Where a session's line goes among the Overview's first: those
+        waiting on you (idle or asking) first, the longest wait first, then
+        those at work (answering)."""
+        key = _session_key(what)
+        since = self.app.session_since.get(key)
+        waiting = self.app.sessions.get(key) in ("idle", "asks")
+        return (0 if waiting else 1), (since if since is not None else float("inf"))
 
     def overview_line(self, reason: str, note: Note, styles: dict[str, str]) -> dict:
-        """The Overview's line for a work item."""
+        """The Overview's line for a work item: as in the list, STAR for its
+        session, then its status's glyph (a blank for each that isn't there), then its
+        project, number and title, and its marks."""
         mark = self.mark(note)
         project, _, _ = note.relpath.partition("/work/")
         number = WORK_ITEM.search(note.relpath).group(1)
-        text = [["● " if mark else "  ", styles[mark] if mark else ""], [f"{project} {number} ", "dim"], [note.title, ""]]
-        if scanned := self.scan_mark(note):
+        session = self.app.sessions.get(str(note.path))
+        held = self.held_items().get(note.path)
+        star = [STAR, f"bold {styles['waiting']}" if session == "asks" else "bold" if session == "answering"
+                else "bold dim"] if session else \
+            [APART, str(self.apart_mark(held).style)] if held is not None else \
+            [parked, "bold dim" if reason in ("cut", "paused") else "bold"] \
+            if (parked := self.app.parked_mark(str(note.path))) else [" ", ""]
+        text = [star, [f"{GLYPHS[mark]} " if mark else "  ", styles[mark] if mark else ""], [f"{project} {number} ", "dim"],
+                [note.title, ""]]
+        decides = self.decisions_of(note)
+        if (scanned := self.scan_mark(note)) == "due":
+            text += [[" due", styles["ready"]], [SCAN_MARKS[scanned], ""]]
+        elif scanned == "go":
+            text.append([" go", styles["ready"]])
+        elif scanned == "decide":
+            if decides:
+                text.append([f" decide {decides}{DECIDE}", styles["ready"]])
+        elif scanned == "veto":
+            text.append([f" veto {self.veto_at(note)}{WAITS}", styles["waiting"]])
+        elif scanned == "parked":
+            text.append([" parked", "dim italic"])
+        elif scanned in SCAN_MARKS:
             text.append([f" {SCAN_MARKS[scanned]}", ""])
-        if note.decisions:
-            text.append([f" {DECIDE}{note.decisions}", styles["waiting"]])
-        if session := self.app.sessions.get(str(note.path)):
-            text.append([" ✦ asks" if session == "asks" else " ✦", styles["waiting"] if session == "asks" else "dim"])
-            if session in ("idle", "asks") and (since := self.app.session_since.get(str(note.path))) is not None:
-                shown, style = self.timer(str(note.path), _minutes_text(time.time() - since))
-                text.append([f" {shown}", style])
+        elif scanned:
+            text += [[f" {scanned}", "dim"], [MACHINE_GLASS, "dim"]]
+        if waits := self.wait_mark(note):
+            text.append([f" {waits}", ""])
+        if decides and scanned != "decide":
+            text.append([f" {DECIDE}{decides}", styles["waiting"]])
+        if session == "asks":
+            text.append([" asks", styles["waiting"]])
+        if session in ("idle", "asks") and (since := self.app.session_since.get(str(note.path))) is not None:
+            shown, style = self.timer(str(note.path), _minutes_text(time.time() - since))
+            text.append([f" {shown}", style])
         try:
             next_step = str(note.read()[0].get("next") or "")
         except OSError:
             next_step = ""
-        help = OVERVIEW[reason][0].upper() + OVERVIEW[reason][1:] + (f". Next: {next_step}" if next_step else ".")
+        words = self.paused_words(str(note.path)) if reason in ("cut", "paused") else \
+            self.turn_words(note) if reason in ("due", "machine", "veto") or scanned == "decide" else \
+            self.wait_words(note)
+        said = [words] if reason == "after" and words else [OVERVIEW[reason][0].upper() + OVERVIEW[reason][1:]] + \
+            ([words] if words else [])
+        help = ". ".join(said) + (f". Next: {next_step}" if next_step else ".")
         return {"id": note.relpath, "text": text, "help": help}
 
+    def go_line(self, reason: str, note: Note, styles: dict[str, str]) -> dict:
+        """The Overview's line for an item waiting on your go: as any, but
+        dim, with *on server* or *on mac*, when its go is the other
+        machine's (where_of); `:go` still gives it."""
+        line = self.overview_line(reason, note, styles)
+        if not self.goes_here(note):
+            where = self.where_of(note)
+            line["text"] = [[text, "dim"] for text, _ in line["text"]] + [[f" on {where}", "dim"]]
+            line["help"] = f"Homed on {where}. " + line["help"]
+        return line
+
     def project_line(self, reason: str, key: str, styles: dict[str, str]) -> dict:
-        """The Overview's line for a session on a project: *✦ palace*,
-        white, or orange with *asks*, and how long it has been idle or
+        """The Overview's line for a session on a project: STAR  palace,
+        the STAR in its column and a blank in the dot's, white, or orange with
+        *asks*, and how long it has been idle or
         asked, in minutes, so that it's sent again only once a minute. A
-        pick selects the project's README, else the home note."""
+        pick selects the note it was started on, else the project's
+        README, else the home note (desk_targets)."""
         root = self.vault.root.resolve()
         folder = Path(key).resolve()
         project = "" if folder == root else folder.relative_to(root).as_posix()
         state = self.app.sessions.get(key)
         white = SESSION[0] if self.app.current_theme.dark else SESSION[1]
-        colour = styles["waiting"] if state == "asks" else f"{'bold' if state == 'answering' else 'dim'} {white}".strip()
-        text = [["✦ ", colour], [project or folder.name, ""]]
+        colour = f"bold {styles['waiting']}" if state == "asks" else \
+            f"bold{'' if state == 'answering' else ' dim'} {white}".strip()
+        text = [[STAR, colour] if state else [self.app.parked_mark(key), "bold dim"] if reason in ("cut", "paused")
+                else [" ", ""], ["  ", ""], [project or folder.name, ""]]
         if state == "asks":
             text.append([" asks", styles["waiting"]])
         if state in ("idle", "asks") and (since := self.app.session_since.get(key)) is not None:
             shown, style = self.timer(key, _minutes_text(time.time() - since))
             text.append([f" {shown}", style])
-        readme = next((n.relpath for n in self.notes if _is_readme(n) and n.path.parent.resolve() == folder), None)
+        target = self.desk_targets().get(key)
+        readme = next((n.relpath for n in self.notes if n.path.resolve() == target), None) if target else None
         home = self.home_note()
         help = ("Claude asks you something in its session on the project." if state == "asks"
-                else "Claude has a session on the project.")
+                else f"Its session on the project is parked: selecting it carries it on. {self.paused_words(key)}."
+                if reason == "paused" else "A crash or hill-ops's end cut its session on the project off: selecting it "
+                f"carries it on. {self.paused_words(key)}." if reason == "cut" else "Claude has a session on the project.")
         return {"id": readme or (home.relpath if home else ""), "text": text, "help": help}
+
+    def paused_words(self, key: str) -> str:
+        """When :pause parked `key`'s session, or you ended it (park_ended),
+        and what it left undone, for its Overview line's help; for one a
+        crash cut off, what it was doing and since when."""
+        entry = self.app.paused.get(key, {})
+        if entry.get("cut"):
+            state, since = entry.get("state"), entry.get("since")
+            doing = {"answering": "answering", "asks": "asking you something"}.get(str(state), "idle")
+            words = f"Cut off {doing}" + (f", from {time.strftime('%a %d %b %H:%M', time.localtime(since))}"
+                                          if isinstance(since, (int, float)) else "")
+            if (pid := self.app.cut_running.get(key)) is not None:
+                words += (f"; its old program still runs (pid {pid}), out of hill-ops's reach: "
+                          "selecting it offers to stop it first")
+            elif state in ("answering", "asks"):
+                words += "; Ret at its prompt resumes it, and it first checks what its turn left"
+            return words
+        at = entry.get("paused")
+        words = ("You ended it" if entry.get("exited") else "Parked by :restart all" if entry.get("restarted")
+                 else "Parked by :pause")
+        words += f" {time.strftime('%a %d %b %H:%M', time.localtime(at))}" if isinstance(at, (int, float)) else ""
+        if entry.get("asking"):
+            words += "; it was asking you something: r at its prompt resumes the session, question and all"
+        elif entry.get("written") is False:
+            words += "; its item wasn't committed after it, so look at it first"
+        return words
 
     def sync_lines(self, styles: dict[str, str]) -> list[dict]:
         """The Overview's first lines, from ~/projects/sync (read_sync): one
@@ -1478,20 +3232,161 @@ class NotesScreen(Screen):
 
         lines = []
         for repo, note in self.sync.get("stuck", []):
-            lines.append({"id": note_of(repo), "text": [["⚠ ", styles["waiting"]], [f"{repo} ", "dim"], [note, ""]],
+            # A row sync copied from the other machine names its host in the repo and in the
+            # note ("server: lantern", "server: 4 to pull"): said once.
+            host, peer, _ = repo.partition(": ")
+            note = note.removeprefix(f"{host}: ") if peer else note
+            lines.append({"id": note_of(repo), "text": [[" ⚠ ", styles["waiting"]], [f"{repo} ", "dim"], [note, ""]],
                           "help": f"sync couldn't do this, at {self.sync.get('when', 'its last run')}. "
                                   "Once it's fixed, the timer pulls it within 15 minutes, or :sync now."})
         if late := self.sync.get("late"):
-            lines.append({"id": note_of(""), "text": [["⚠ ", styles["waiting"]], ["sync ", "dim"], [f"last ran {late}", ""]],
+            lines.append({"id": note_of(""), "text": [[" ⚠ ", styles["waiting"]], ["sync ", "dim"], [f"last ran {late}", ""]],
                           "help": "Whatever runs sync --pull, such as a timer, hasn't for over an hour: "
                                   "has it stopped? Its log says why."})
         return lines
+
+    def replica_lines(self, styles: dict[str, str]) -> list[dict]:
+        """The Overview's group of replica's unread wake reports (work/126):
+        a heading (id REPLICA) summing them up, then a row per item, Decide,
+        done item, dead job or stuck repo (REPLICA_KINDS) across them, the
+        newest report first, an item named twice with its newest words; at
+        most REPLICA_SHOWN rows. A stuck repo the sync's lines show is left
+        out. Each row's id is REPLICA_ROW and its place, and replica_items
+        maps it to its item."""
+        reports = [report for report in self.replica if not _is_digest(report)]
+        if not reports:
+            return []
+        stuck = {repo for repo, _ in self.sync.get("stuck", [])} if self.sync else set()
+        rows, seen = [], set()
+        for report in reversed(reports):
+            for kind in REPLICA_KINDS:
+                entries = report.get(kind)
+                for entry in entries if isinstance(entries, list) else []:
+                    if (found := _replica_entry(entry)) is None or (kind, found[0]) in seen:
+                        continue
+                    if kind == "stuck" and found[0] in stuck:
+                        continue
+                    seen.add((kind, found[0]))
+                    rows.append((kind, *found, report["id"]))
+        counts = Counter(kind for kind, *_ in rows)
+        words = {"items": "your turn", "decides": "Decide", "done": "done", "dead": "🤍", "stuck": "⚠"}
+        summary = [f"{counts[kind]} {words[kind]}" + ("s" if kind == "decides" and counts[kind] > 1 else "")
+                   for kind in ("items", "decides", "done", "dead", "stuck") if counts[kind]]
+        summary.append(f"{len(reports)} unread")
+        more = len(rows) - REPLICA_SHOWN
+        lines = [{"id": REPLICA, "text": [[f" ◆ replica {_replica_when(reports[-1])}: ", "bold"],
+                                          [" · ".join(summary), ""]],
+                  "help": "replica's wake reports since you last read one: what became your turn, new Decides, "
+                          "items done, dead jobs and stuck repos. Picking this line marks them read; "
+                          "so does picking one below, which selects its item."
+                          + (f" … {more} more." if more > 0 else "")}]
+        marks = {"items": (" ⏳ ", styles.get("waiting", "")), "decides": (" ❓ ", styles.get("ready", "")),
+                 "done": (" ✓ ", styles.get("done", "")), "dead": (" 🤍 ", ""), "stuck": (" ⚠ ", styles.get("waiting", ""))}
+        relpaths = {note.relpath for note in self.notes}
+        for n, (kind, path, text, id) in enumerate(rows[:REPLICA_SHOWN]):
+            shown = text if kind != "decides" or len(text) <= DECIDE_CUT else text[:DECIDE_CUT - 1] + "…"
+            if kind == "done" and not shown:
+                shown = "done"
+            mark, style = marks[kind]
+            line_id = f"{REPLICA_ROW}{n}"
+            if path in relpaths:
+                self.replica_items[line_id] = path
+            self._shown(id, f"{kind}:{path}" + (f":{text}" if kind == "decides" else ""))
+            lines.append({"id": line_id, "text": [[mark, style], [f"{_replica_name(path)} ", "dim"], [shown, ""]],
+                          "help": f"From replica's report {id}: {path}" + (f": {text}" if text else "") +
+                                  ". Picking this line marks the reports read and selects it."})
+        return lines
+
+    def digest_lines(self, styles: dict[str, str]) -> list[dict]:
+        """The Overview's group of replica's newest unread digest (work/131):
+        a heading (id DIGEST) with each list's count, *PRESS* first while a
+        reset is due, then a row per row of the digest's `reset` (work/158,
+        DIGEST_RESET, _reset_row), then a row per line of
+        DIGEST_LISTS, at most DIGEST_SHARE of each list (work/139), close
+        by hand before close to read, then the `next` rows in a share of
+        their own, at most REPLICA_SHOWN, so a long digest never hides them
+        (work/136).
+        Each row's id is DIGEST_ROW and its place, and replica_items maps it
+        to its item."""
+        digest = next((report for report in reversed(self.replica) if _is_digest(report)), None)
+        if digest is None:
+            return []
+        entries = [entry for entry in digest.get("lines") or [] if isinstance(entry, dict)]
+        entries += [dict(entry, list="next") for entry in digest.get("next") or [] if isinstance(entry, dict)]
+        counts = Counter(entry.get("list") for entry in entries if entry.get("list") != "next")
+        order = list(DIGEST_LISTS)
+        rows = sorted((entry for entry in entries if entry.get("list") in DIGEST_LISTS),
+                      key=lambda entry: (order.index(entry["list"]), entry.get("sub") != "hands"))
+        named = [list for list in order if list != "next"] + ["handoff"]
+        nexts = [entry for entry in rows if entry["list"] == "next"]
+        parts = [f"{list} {counts[list]}" for list in named if counts[list]]
+        parts += [f"{list} {n}" for list, n in counts.items() if list not in named and isinstance(list, str)]
+        resets = [found for row in (digest.get("reset") if isinstance(digest.get("reset"), list) else [])
+                  if (found := _reset_row(row)) is not None]
+        summary = " · ".join((["PRESS"] if any(due for due, *_ in resets) else [])
+                             + parts + ([f"next {len(nexts)}"] if nexts else []))
+        shapes = [f"{shape} {n}" for shape, n in (digest.get("shapes") or [])[:3]
+                  if isinstance(shape, str) and isinstance(n, int)]
+        shown = [entry for list in order if list != "next"
+                 for entry in [entry for entry in rows if entry["list"] == list][:DIGEST_SHARE]] + nexts[:REPLICA_SHOWN]
+        more = len(rows) - len(shown)
+        lines = [{"id": DIGEST, "text": [[f" ◇ digest {_replica_when(digest)}: ", "bold"], [summary or "nothing", ""]],
+                  "help": "replica's digest, the standing view: what could close (a live check to read or do), "
+                          "what's stalled or diminishing, and what's your turn. handoff counts the items one or two "
+                          "loop-contract parts short, all in another list too"
+                          + (f" (the most: {', '.join(shapes)})" if shapes else "")
+                          + ". Picking this line marks it read; so does picking one below, which selects its item."
+                          + (f" … {more} more." if more > 0 else "")}]
+        for n, (due, text, help) in enumerate(resets):  # no item, never _shown (replica 036)
+            lines.append({"id": f"{DIGEST_RESET}{n}",
+                          "text": [[" ⚡ " if due else " ↻ ", styles.get("ready" if due else "waiting", "")],
+                                   ["reset ", "dim"], [text, ""]],
+                          "help": f"{help} From replica's digest {digest['id']}; picking this line marks it read."})
+        relpaths = {note.relpath for note in self.notes}
+        style = {"close": styles.get("done", ""), "pierre": styles.get("waiting", "")}
+        for n, entry in enumerate(shown):
+            if (found := _replica_entry(entry)) is None:
+                continue
+            path, text = found
+            line_id = f"{DIGEST_ROW}{n}"
+            if path in relpaths:
+                self.replica_items[line_id] = path
+            self._shown(digest["id"], f"next:{path.split('/')[0]}" if entry["list"] == "next" else
+                        entry["id"] if isinstance(entry.get("id"), str) else f"{digest['id']}:{entry['list']}:{path}")
+            lines.append({"id": line_id, "text": [[DIGEST_LISTS[entry["list"]], style.get(entry["list"], "")],
+                                                  [f"{_replica_name(path)} ", "dim"], [text, ""]],
+                          "help": f"From replica's digest {digest['id']}, {entry['list']}: {path}"
+                                  + (f": {text}" if text else "") + ". Picking this line marks the digest read and selects it."})
+        return lines
+
+    def _shown(self, report: str, key: str) -> None:
+        """Note that the Overview drew `report`'s row `key` (work/137): a
+        change report's `<kind>:<path>` (a Decide's `decides:<path>:<line>`),
+        a digest's line id or `next:<project>`, each once."""
+        keys = self.replica_shown.setdefault(report, [])
+        if key not in keys:
+            keys.append(key)
+
+    def read_replica_reports(self, how: str, digest: bool = False) -> None:
+        """Mark the unread change reports read, or with `digest` the digest
+        (mark_replica_read), `how` heading or row, and that Overview group
+        goes; the other stays unread."""
+        reports = [report for report in self.replica if _is_digest(report) == digest]
+        self.replica = [report for report in self.replica if _is_digest(report) != digest]
+        if not reports:
+            return
+        root, shown = self.vault.root, dict(self.replica_shown)
+        self.run_worker(lambda: mark_replica_read(reports, how, root, shown), thread=True, group="replica",
+                        exit_on_error=False)
+        self.reload(quiet=True)
 
     def wrap_done(self) -> None:
         """Wrap or park the idle sessions whose conversation has handed off,
         as the README's Claude's pane has it (park_reason): its program
         stops, and selecting the item again carries the session on. A
-        session parked while shown is offered again in Claude's pane."""
+        session parked while shown is offered again in Claude's pane. Those
+        parked on an item finished since go (unpark_finished)."""
+        self.unpark_finished()
         sessions = self.app.sessions
         self.started_as = {key: self.started_as[key] if key in self.started_as else self.mark_of(key) for key in sessions}
         for key, state in list(sessions.items()):
@@ -1499,8 +3394,38 @@ class NotesScreen(Screen):
                 continue
             shown = self.app.claude
             self.app.end_claude(key)
-            if reason != "done" and shown is not None and shown[0] == key:
+            if reason in FINISHED:
+                self.select_top(key)
+            elif shown is not None and shown[0] == key:
                 self.app.show_claude(*shown)
+
+    def select_top(self, closed: str) -> None:
+        """Once the session on `closed` has ended, by you (/exit, Ctrl-d,
+        not /clear) or palace's wrap of its item, and the list's selection
+        is on that item, select the first work item in the Overview that
+        wants you (TOP_TIERS, each in the Overview's order): a session
+        waiting on you, the longest wait first; then one that asks, whose
+        job died, whose wait is over, that waits for your answer or your
+        go; then a session parked or cut off; then one doing, then open.
+        What waits on something else (a session at work, a job, a day, an
+        item or an event) is passed over, as are the closed one and an item
+        the list hides; with none left, the selection stays (work/110)."""
+        if self.current is None or str(self.current.path) != closed:
+            return
+        notes = {note.relpath: note for note in self.notes}
+        tiers: list[tuple[int, Note]] = []
+        for line in self.overview()["lines"]:
+            note = notes.get(str(line.get("id") or ""))
+            if note is None or not WORK_ITEM.search(note.relpath) or str(note.path) == closed:
+                continue
+            session = self.app.sessions.get(str(note.path))
+            reason = "session" if session in ("idle", "asks") else None if session else self.overview_reason(note)
+            tier = next((i for i, reasons in enumerate(TOP_TIERS) if reason in reasons), None)
+            if tier is not None:
+                tiers.append((tier, note))
+        for _, note in sorted(tiers, key=lambda entry: entry[0]):
+            if self.select_path(str(note.path), quiet=True):
+                return
 
     def mark_of(self, key: str) -> str | None:
         """The mark of the item a session's key names, if palace lists it."""
@@ -1508,17 +3433,20 @@ class NotesScreen(Screen):
         return self.mark(note) if note is not None else None
 
     def park_reason(self, key: str) -> str | None:
-        """Why the idle session `key` parks now, else None: "done" for an
-        item done and pushed; its status for one that turned ready or
-        running while the session ran (it handed off), once its file is
-        written back (committed); and, once idle for Palace → Park idle
+        """Why the idle session `key` parks now, else None: its status for
+        an item done or dropped, and pushed (finished), or for one that
+        turned ready or running while the session ran (it handed off),
+        once its file is written back (committed); and, once idle for Palace → Park idle
         sessions after, its status for one waiting, ready or running
-        (written back too), or "project" for a session on a project."""
+        (written back too), or "project" for a session on a project. None
+        while it hosts work that dies with it (claude.hosts_work)."""
+        if hosts_work(self.app.claude_states.get(key) or {}):
+            return None
         note = next((n for n in self.notes if str(n.path) == key), None)
         if note is not None:
+            if self.finished(note):
+                return note.status
             mark = self.mark(note)
-            if mark == "done":
-                return "done"
             if mark not in ("ready", "running", "waiting"):
                 return None
             handed_off = mark != "waiting" and self.started_as.get(key) != mark
@@ -1528,6 +3456,11 @@ class NotesScreen(Screen):
         if WORK_ITEM.search(key) or not Path(key).is_dir():
             return None  # an item palace doesn't list, such as one hidden by a search
         return "project" if self.idle_long(key) else None
+
+    def finished(self, note: Note) -> bool:
+        """Whether a work item is done or dropped, committed and pushed (a
+        done one shows violet), so the conversation on it is over."""
+        return note.status in FINISHED and self.done_states.get(note.path) == "done"
 
     def idle_long(self, key: str) -> bool:
         """Whether session `key` has been idle for Palace → Park idle
@@ -1539,16 +3472,27 @@ class NotesScreen(Screen):
     def find_item(self, spec: str) -> Note | None:
         """The note `spec` names on the command line: its path in the
         vault, with or without .md, or a work item as PROJECT NNN, such as
-        "palace 020", as the Overview shows it."""
-        spec = spec.strip()
+        "palace 020", as the Overview shows it. When none is found and the
+        vault changed since it was read, as when hill-ops's strip names an
+        item it has just filed, the vault is read again with that note
+        selected, since a reload keeping the old selection would move the
+        cursor back after the command selects it."""
+        note = self._find_item(spec.strip(), self.notes)
+        if note is None and self.vault.root.is_dir() and self.vault.stamp() != self.vault_stamp:
+            if (fresh := self._find_item(spec.strip(), _work_notes(self.vault.notes()))) is not None:
+                self.reload(select=fresh.relpath, quiet=True)
+                note = self._find_item(spec.strip(), self.notes)
+        return note
+
+    def _find_item(self, spec: str, notes: list[Note]) -> Note | None:
         if m := re.fullmatch(r"(\S+)\s+(\d+)", spec):
-            return next((n for n in self.notes if n.relpath.startswith(f"{m[1]}/work/")
+            return next((n for n in notes if n.relpath.startswith(f"{m[1]}/work/")
                          and (number := WORK_ITEM.search(n.relpath)) and int(number[1]) == int(m[2])), None)
         try:
             relpath = Path(spec).expanduser().resolve().relative_to(self.vault.root.resolve()).as_posix()
         except ValueError:
             relpath = spec
-        return next((n for n in self.notes if n.relpath in (relpath, f"{relpath}.md")), None)
+        return next((n for n in notes if n.relpath in (relpath, f"{relpath}.md")), None)
 
     def command_item(self, spec: str, command: str) -> Note | None:
         """The work item a command acts on: the one `spec` names, else the
@@ -1566,7 +3510,9 @@ class NotesScreen(Screen):
 
     def set_status(self, arg: str) -> None:
         """`:set-status STATUS [ITEM]`: the item's status, and its `since:`
-        today if the status changed."""
+        today if the status changed. Once written, it adds its row to the
+        folder's goes/<host>.jsonl where the folder has `scan` (record_status,
+        work/129): Pierre's input, credited by its item."""
         status, _, spec = arg.partition(" ")
         status = status.casefold()
         if status not in ITEM_STATUSES:
@@ -1583,34 +3529,84 @@ class NotesScreen(Screen):
             self.notify(f"Can't change {note.title}: {e.strerror}", severity="error")
             self.app.report(f"can't change a work item's status: {e.strerror}")
             return
+        root = self.vault.root
+        if "scan" in scripts(root):
+            record_status(root, note.relpath, status, this_host())
         self.notify(f"{note.title}: {status}")
         self.reload()
 
-    def select_path(self, path: str, asked: str = "Claude asked", follow: bool = True) -> bool:
+    def band_asked(self, key: str, line: str) -> None:
+        """Run the command line a click in the band of `key`'s session wrote
+        (claude.band_line, hill work/159): `set-status STATUS` sets that
+        session's own item's status, as :set-status does; an ITEM the line
+        names is ignored. `select` selects that item, and the preview
+        follows, but Claude's pane stays where it is, as for a note Claude
+        names in $PALACE_SELECT (work/166); words after it are ignored.
+        Anything not on claude.ASKABLE, or for a desk session (a folder),
+        says so and runs nothing. One that runs is a click in Claude's pane
+        in hill-ops's log (`used`, part Claude), so audit/check.py can count
+        it (work/157); set_status, with an underscore, as the log takes no
+        hyphen."""
+        command, _, arg = line.partition(" ")
+        if command not in ASKABLE:
+            self.notify(f"Claude's band asked for “{command}”, which palace doesn't take from it", severity="warning")
+            self.app.report("Claude's band asked for something palace doesn't take from it")
+            return
+        if command == "select":
+            if not WORK_ITEM.search(key):
+                self.notify("Claude's band asked to select its item, but its session is on no work item",
+                            severity="warning")
+                self.app.report("Claude's band asked to select its item, but its session is on no work item")
+                return
+            self.app.used("select", "click", "Claude")
+            self.select_path(key, asked="Claude's band asked", follow=False)
+            return
+        status = (arg.split() or [""])[0].casefold()
+        if status not in ITEM_STATUSES:
+            self.notify(f"Claude's band asked for a status palace doesn't have: “{status}”", severity="warning")
+            self.app.report("Claude's band asked for a status palace doesn't have")
+            return
+        if not WORK_ITEM.search(key):
+            self.notify("Claude's band asked for a status, but its session is on no work item", severity="warning")
+            self.app.report("Claude's band asked for a status on no work item")
+            return
+        self.app.used("set_status", "click", "Claude")
+        self.set_status(f"{status} {key}")
+
+    def select_path(self, path: str, asked: str = "Claude asked", follow: bool = True, quiet: bool = False) -> bool:
         """Select the note at `path` in the list, as Claude asks through
         $PALACE_SELECT, or a pick in the Overview: the preview follows it,
         and Claude's pane too unless not to `follow`. One the list hides,
         outside the vault or not a note, says so instead, `asked` saying who
-        asked, and gives False."""
+        asked, unless `quiet`, and gives False. A note the list shows
+        already, its folders open, is selected without rebuilding the list."""
         try:
             relpath = Path(path).resolve().relative_to(self.vault.root.resolve()).as_posix()
         except ValueError:
             relpath = None
         note = next((n for n in self.notes if n.relpath == relpath), None)
         if note is None:
-            self.notify(f"{asked} to select a note palace doesn't have: {path}", severity="warning")
-            self.app.report(f"{asked} to select a note palace doesn't have")
+            if not quiet:
+                self.notify(f"{asked} to select a note palace doesn't have: {path}", severity="warning")
+                self.app.report(f"{asked} to select a note palace doesn't have")
             return False
-        if self.in_map:
+        # Leaving the map rebuilds the list, so the note is selected in that.
+        mapped = self.in_map
+        if mapped:
             self.action_toggle_map()
         if note not in self.visible_notes():
-            self.notify(f"{asked} to select {note.title}, which the list hides now "
-                        "(a filter, the zoom, or List → Hide done items)", severity="warning")
-            self.app.report(f"{asked} to select a note the list hides")
+            if not quiet:
+                self.notify(f"{asked} to select {note.title}, which the list hides now "
+                            "(a filter, the zoom, or List → Hide done items)", severity="warning")
+                self.app.report(f"{asked} to select a note the list hides")
             return False
         if not follow:
             self.app.claude_held = str(note.path)
-        self.build_tree(note.relpath)
+        tree = self.query_one("#notes", NotesTree)
+        if not mapped and (leaf := _shown_leaf(tree.root, note)) is not None and tree.last_line >= 0:
+            _move_to(tree, leaf)
+        else:
+            self.build_tree(note.relpath)
         return True
 
     def reveal(self, relpath: str) -> None:
@@ -1627,10 +3623,13 @@ class NotesScreen(Screen):
     def save_collapsed(self) -> None:
         self.set_pref(("notes", "collapsed"), sorted(self.collapsed), [])
 
-    def _move_cursor(self, node: TreeNode | None, scroll: float | None = None) -> None:
+    def _move_cursor(self, node: TreeNode | None, scroll: float | None = None, lost: bool = False) -> None:
         """Move the list's cursor to `node`, else the first note, and show
         it; or, given the list's `scroll` from before it was rebuilt, scroll
-        back there and leave the preview alone, if `node` is there."""
+        back there and leave the preview alone, if `node` is there. `lost`:
+        the note selected left the list, so the first note is held
+        (claude_held) and Claude's pane stays on the session you may be
+        typing in (work/125)."""
         tree = self.query_one("#notes", NotesTree)
         self.placed = True
         if scroll is not None and node is not None:
@@ -1639,6 +3638,8 @@ class NotesScreen(Screen):
             return
         if node is None:
             node = self._first_note(tree.root) or next(iter(tree.root.children), None)
+        if lost and node is not None and isinstance(node.data, Note):
+            self.app.claude_held = str(node.data.path)
         if node is not None:
             _move_to(tree, node)
         self.show_preview(self.current)
@@ -1662,6 +3663,8 @@ class NotesScreen(Screen):
             return f"No titles contain “{self.search_text}”"
         if self.work_filter == "progress":
             return "No work items in progress"
+        if self.work_filter == "hidden":
+            return "No done items hidden (settings: List → Hide done items)"
         if self.work_filter is not None:
             return f"No work items {self.work_filter}"
         return "No notes yet: press n to write one"
@@ -1677,6 +3680,8 @@ class NotesScreen(Screen):
             parts.append(f"titles with “{self.search_text}”")
         if self.work_filter == "progress":
             parts.append("work in progress")
+        elif self.work_filter == "hidden":
+            parts.append("hidden done items")
         elif self.work_filter is not None:
             parts.append(f"work items {self.work_filter}")
         if self.zoom is not None and self.zoomed is not None and self.zoom_style == "only":
@@ -1688,8 +3693,25 @@ class NotesScreen(Screen):
         if restart := self.app.restart_text():
             header.append(" · ")
             header.append_text(restart)
-        header.append(" · " + " · ".join(parts[1:]))
+        if pausing := self.app.pause_text():
+            header.append(" · ")
+            header.append_text(pausing)
+        if claiming := self.app.claim_text():
+            header.append(" · ")
+            header.append_text(claiming)
+        header.append(" · " + parts[1])
+        if self.hidden_done and not self.filtering:
+            # A chip: a click shows them (work/165).
+            header.append(" · ")
+            header.append(f" {self.hidden_done} done hidden ", style=Style(dim=True, meta={"@click": "screen.show_hidden"}))
+        if parts[2:]:
+            header.append(" · " + " · ".join(parts[2:]))
         self.query_one("#header", Static).update(header)
+        go = self.query_one("#go-line", GoLine)
+        if (summary := self.go_summary()) is not None:
+            go.update(Text.assemble(*((text, Style.parse(style) if style else "") for text, style in summary),
+                                    no_wrap=True, overflow="ellipsis"))
+        go.display = summary is not None
 
     def pane_keys(self, keys: list[Key]) -> list[Key]:
         """The keys for a pane's key line: inside hill-ops, without those for the
@@ -1729,10 +3751,17 @@ class NotesScreen(Screen):
             return f"  {note.folder}/"
         return ""
 
+    def named(self, note: Note) -> str:
+        """The note as the preview names it: its title, or, when its title
+        alone doesn't say which note it is (where's rule), its
+        folder-relative path, `projects/hill/README` (work/161)."""
+        if self.where(note):
+            return f"{note.folder}/{note.title}"
+        return note.title
+
     def map_label(self, note: Note) -> Text:
         label = Text(note.title)
         label.append(self.where(note), style="dim")
-        label.append_text(self.mark_text(note))
         count = len(self.graph.links_from(note))
         if count:
             label.append(f"  {count} link{'s' * (count != 1)}", style="dim")
@@ -1761,7 +3790,6 @@ class NotesScreen(Screen):
             self.update_keys()
             return
         label = Text.assemble((root.title, "bold"), (self.where(root), "dim"))
-        label.append_text(self.mark_text(root))
         tree.root.set_label(label)
         tree.root.data = MapItem("note", root, path=(root.relpath,))
         linked_from = self.graph.links_to(root)
@@ -1872,31 +3900,228 @@ class NotesScreen(Screen):
     def note_info(self, note: Note | None) -> dict[str, Any]:
         """What the preview shows of a note, as the preview's pane hears
         it: its title, folder (when the title alone doesn't say which note
-        it is), when it changed, tags, links each way and body; and its
-        path and the folder micro runs in for it, for Claude on the note.
-        Nothing for no note."""
+        it is), when it changed, tags, links each way and body; for a done
+        item "to push", the commits that keep it so (push_lines), in that
+        mark's colour; its frontmatter as written, with Preview →
+        Frontmatter shown (_frontmatter), and `status:`'s mark colour; a work
+        item's status (status_of) and next step, for a click to act on
+        (next_step); its path and
+        the folder micro runs in for it, for Claude on the note; and, once
+        its 🤍 was clicked, its dead job (`job`, ask_job); for a project's
+        desk, replica's rows for the project (`desk`, desk_info). Nothing for
+        no note."""
         if note is None:
             return {}
+        meta, fields = "", {}
+        screen = note.path.suffix not in MARKDOWN  # a screen capture, `.ans` (hill-ops work/053)
         try:
-            body = note.body
+            text = note.path.read_text(errors="replace")
         except OSError as e:
             body = f"*Can't read this note: {e.strerror}*"
+        else:
+            fields, body = ({}, text) if screen else parse(text)
+            if not screen and self.pref(("notes", "frontmatter"), False):
+                meta = _frontmatter(text, body)
+        mark = self.mark(note)
         return {
+            "screen": screen,
+            "frontmatter": meta, "status_style": self.mark_styles().get(mark, "") if mark else "",
+            "next": self.next_step(note, fields), "status": self.status_of(note, fields),
             "title": note.title, "where": self.where(note), "modified": f"{note.modified:%d %b %Y %H:%M}",
             "tags": list(note.tags),
-            "links_to": [l.note.title if l.note else f"{l.target} (no note yet)" for l in self.graph.links_from(note)],
-            "linked_from": [n.title for n in self.graph.links_to(note)],
+            "links_to": [self.named(l.note) if l.note else f"{l.target} (no note yet)" for l in self.graph.links_from(note)],
+            "linked_from": [self.named(n) for n in self.graph.links_to(note)],
+            "to_push": self.push_lines(note), "to_push_style": self.mark_styles()["to push"],
             "body": body, "path": str(note.path), "cwd": str(self.work_dir(note)),
-        }
+        } | ({"contract": contract} if (contract := self.contract_of(note, fields)) else {}) \
+          | ({"job": self.job_shown[1]} if self.job_shown and self.job_shown[0] == str(note.path) else {}) \
+          | ({"desk": desk} if (desk := self.desk_info(note)) else {})
+
+    def contract_of(self, note: Note, fields: dict) -> dict | None:
+        """What an open work item hands a runner run, the scan's `contract`
+        (read_work_contracts, work/132); None for a note, an item done or
+        dropped since the scan, or one the scan gives none."""
+        if not WORK_ITEM.search(note.relpath) or fields.get("status") in ("done", "dropped"):
+            return None
+        return self.contracts.get(note.path.resolve())
+
+
+    def desk_info(self, note: Note) -> dict[str, Any] | None:
+        """replica's rows for a desk's project (work/141), from its desk.json
+        (read_desk): `when` it wrote them, its `rows` (kind, path, why and
+        `name`, an item's number in its own project, else as the Overview
+        names it) and the desk log's last lines (`log`). None for a note
+        that isn't a desk, or a project with neither."""
+        if not (match := DESK.match(note.relpath)):
+            return None
+        entry = (read_desk().get("projects") or {}).get(match[1])
+        if not isinstance(entry, dict):
+            return None
+        rows = [{"kind": str(row.get("kind") or ""), "path": path, "why": str(row.get("why") or ""),
+                 "name": number[1] if (number := re.match(rf"^{re.escape(match[1])}/work/(\d+)-", path))
+                 else _replica_name(path).removeprefix(f"{match[1]}/work/")}
+                for row in entry.get("rows") or [] if isinstance(row, dict) and isinstance(path := row.get("path"), str)]
+        log = [{"kind": str(row.get("kind") or ""), "text": str(row.get("text") or "")}
+               for row in entry.get("log") or [] if isinstance(row, dict)]
+        if not rows and not log:
+            return None
+        self.desk_shown = (note.relpath, rows)
+        return {"when": _replica_when(read_desk()), "rows": rows, "log": log}
+
+    def desk_unread(self, note: Note) -> int:
+        """How many rows a desk's project has in replica's desk.json while
+        its brief is unread here (palace's replica.json `desks`, by project);
+        0 once its preview has shown them (read_desk_brief), for no brief, or
+        for a note that isn't a desk."""
+        if not (match := DESK.match(note.relpath)):
+            return 0
+        desk = read_desk()
+        entry = (desk.get("projects") or {}).get(match[1])
+        rows = entry.get("rows") if isinstance(entry, dict) else None
+        brief = desk.get("brief")
+        if not isinstance(brief, str) or not isinstance(rows, list) or not rows:
+            return 0
+        read = _read_replica_state().get("desks")
+        return 0 if isinstance(read, dict) and read.get(match[1]) == brief else len(rows)
+
+    def read_desk_brief(self, note: Note, rows: list[dict]) -> None:
+        """The desk's preview showed its rows: its brief counts as read in
+        palace's replica.json, and the folder's goes/<host>.jsonl, where it
+        has `scan`, takes a report-read row, `how` desk, its rows' keys
+        `<kind>:<path>` (record_read, as hill 137's), so replica sees it."""
+        if not (match := DESK.match(note.relpath)) or not self.desk_unread(note):
+            return
+        brief = read_desk()["brief"]
+        desks = _read_replica_state().get("desks")
+        _write_replica_read(desks={**(desks if isinstance(desks, dict) else {}), match[1]: brief})
+        if "scan" in scripts(self.vault.root):
+            try:
+                record_read(self.vault.root, brief, "desk", this_host(), rows=[f"{r['kind']}:{r['path']}" for r in rows])
+            except OSError:
+                pass
+        self.query_one("#notes", NotesTree).refresh()
+
+    def desk_pick(self, n: int) -> None:
+        """A click on the desk's row `n` (work/141): select its item, or
+        the note its path names."""
+        relpath, rows = self.desk_shown
+        if self.current is None or self.current.relpath != relpath or not 0 <= n < len(rows):
+            return
+        self.select_path(str(self.vault.root / rows[n]["path"]), asked="A click on a desk row")
+
+    def status_of(self, note: Note, fields: dict) -> str:
+        """A work item's `status:`, which the preview says in words before
+        its next step (work/149); none for a note that isn't an item, or a
+        sample."""
+        if not WORK_ITEM.search(note.relpath) or _is_sample(note):
+            return ""
+        return str(fields.get("status") or "").strip()
+
+    def next_step(self, note: Note, fields: dict) -> str:
+        """A work item's `next:`, which a click in the preview acts on with
+        `:work`: none for a note that isn't an item, an item done or dropped,
+        or one of a mirror, where palace offers no session (work item 042)."""
+        if not WORK_ITEM.search(note.relpath) or fields.get("status") in ("done", "dropped"):
+            return ""
+        if self.app.claude_mirror(str(note.path)):
+            return ""
+        return str(fields.get("next") or "").strip()
 
     def show_preview(self, note: Note | None) -> None:
         info = self.note_info(note)
         self.app.tell_sides("note", **info)
         self.app.follow_note(info)
-        self.query_one("#preview-title", Static).update(heading(info) if info else "")
-        self.query_one("#preview", Markdown).update(str(info.get("body") or ""))
+        self.query_one("#preview-title", Static).update(heading(info, work="app.work_next") if info else "")
+        meta = frontmatter(info, "app.work_next")
+        self.query_one("#preview-meta", Static).update(meta)
+        self.query_one("#preview-frontmatter").set_class(not meta, "-hidden")
+        self.query_one("#preview-job", Static).update(job_text(info.get("job"), "app.job_start"))
+        self.query_one("#preview-job").set_class(not info.get("job"), "-hidden")
+        desk = desk_text(info.get("desk"), lambda n: f"app.desk_pick({n})")
+        self.query_one("#preview-desk", Static).update(desk)
+        self.query_one("#preview-desk").set_class(not desk, "-hidden")
+        if note is not None and info.get("desk"):
+            self.read_desk_brief(note, info["desk"]["rows"])
+        show_body(self, info)
         self.query_one("#preview-scroll", VerticalScroll).scroll_home(animate=False)
         self._check_git()
+
+    def ask_job(self, path: str) -> None:
+        """A click on an item's 🤍 (work/122): select the item, and show in
+        the preview what the scan said of its dead job (job.view); for a
+        systemd job, then its state and its journal's last lines from its
+        host, read off the screen's thread, and *start again* under them
+        (job_start). It stays while the item is selected."""
+        target = Path(path).resolve()
+        scanned = next((item.get("job") for item in _work_scan().get("items") or []
+                        if isinstance(item, dict) and isinstance(item.get("path"), str)
+                        and (self.vault.root / item["path"]).resolve() == target), None)
+        here = this_host()
+        shown = jobs.view(scanned if isinstance(scanned, dict) else {}, here)
+        self.job_shown = (path, shown)
+        self.select_path(path, asked="A click on 🤍")
+        self._show_job(path)
+        if shown["reads"] and (job := jobs.parse(shown["name"])) is not None:
+            self.run_worker(lambda: self._job_read(path, job, here), thread=True, exclusive=True, group="job",
+                            exit_on_error=False)
+
+    def _job_read(self, path: str, job: jobs.Job, here: str) -> None:
+        said = jobs.read(job, here, self.app.stopping)
+        if not self.app.stopping.is_set():  # palace is exiting: nothing more to show
+            self.app.call_from_thread(self._job_said, path, said)
+
+    def _job_said(self, path: str, said: dict) -> None:
+        """The host's answer about the job shown: a slower one, for an item
+        no longer selected, comes too late. Lines read without an error
+        offer *start again*."""
+        if self.job_shown is None or self.job_shown[0] != path:
+            return
+        shown = self.job_shown[1] | {"said": None, "error": None} | said
+        if "lines" in said and "error" not in said and "can_start" not in said:
+            shown["can_start"] = True
+        self.job_shown = (path, shown)
+        self._show_job(path)
+
+    def _show_job(self, path: str) -> None:
+        if self.current is not None and str(self.current.path) == path:
+            self.show_preview(self.current)
+
+    def job_start(self) -> None:
+        """A click on *start again* under a dead job: start it on its host
+        (job.start), off the screen's thread, then read its lines again;
+        after a good start, the scan that makes 🤍 go runs (_job_started)."""
+        if self.job_shown is None or not self.job_shown[1].get("can_start"):
+            return
+        path, shown = self.job_shown
+        if (job := jobs.parse(shown.get("name"))) is None:
+            return
+        here = this_host()
+        self._job_said(path, {"said": "starting…", "can_start": False})
+
+        def run() -> None:
+            started = jobs.start(job, here, self.app.stopping)
+            read = jobs.read(job, here, self.app.stopping) if "error" not in started else {}
+            if not self.app.stopping.is_set():  # palace is exiting: nothing more to show
+                self.app.call_from_thread(self._job_started, path, job, here, started, read)
+
+        self.run_worker(run, thread=True, exclusive=True, group="job", exit_on_error=False)
+
+    def _job_started(self, path: str, job: jobs.Job, here: str, started: dict, read: dict) -> None:
+        """A start's answer: what failed, with *start again* back; or the
+        job's new state and lines. The 🤍 comes from the job host's scan, so
+        after a good start palace has it read: `:sync`, which brings
+        another host's scan here (that host's ran with the start), or `:scan`
+        on this one."""
+        if "error" in started:
+            self.app.report("a dead job didn't start again")
+            self._job_said(path, {"error": f"didn't start: {started['error']}", "can_start": True})
+            return
+        self._job_said(path, read | {"state": started["state"], "can_start": False,
+                                     "said": f"started {started['started']}; the 🤍 goes once the scan reads it"})
+        if job.host == here:
+            self.app.run_script("scan")
+        else:
+            self.app.run_script("sync", "--pull")
 
     def _check_git(self) -> None:
         """Look up, off the screen's thread, how the repository of the note
@@ -1931,8 +4156,22 @@ class NotesScreen(Screen):
     @on(Tree.NodeHighlighted, "#notes")
     def note_highlighted(self, event: Tree.NodeHighlighted) -> None:
         data = event.node.data
+        if self.job_shown and not (isinstance(data, Note) and str(data.path) == self.job_shown[0]):
+            self.job_shown = None  # a move away drops the job: no ssh per arrow key
         self.show_preview(data if isinstance(data, Note) else None)
         self.keep_place()
+
+    @on(Tree.NodeSelected, "#notes")
+    def note_selected(self, event: Tree.NodeSelected) -> None:
+        """One pane at a time, Ret on a note, or a tap on the one already
+        selected, shows hill-ops's Preview tab; a tap that moves to a note
+        stays on the list (work/127)."""
+        tree = event.node.tree
+        moved = getattr(tree, "click_from", None) not in (None, event.node)
+        if isinstance(tree, NotesTree):
+            tree.click_from = None
+        if self.app.one_pane and isinstance(event.node.data, Note) and not moved and self.app.client is not None:
+            self.app.client.send("tab.select", tab="view")
 
     @on(Tree.NodeHighlighted, "#map")
     def map_highlighted(self) -> None:
@@ -1957,7 +4196,13 @@ class NotesScreen(Screen):
         if place != self.place:
             self.place = place
             _write_place(place)
-        session = {"recent": self.recent_projects, "zoom": self.zoom}
+        self.keep_session()
+
+    def keep_session(self) -> None:
+        """Write what this hill-ops instance worked on, its ticks and its
+        zoom, when they changed (_write_session)."""
+        session = {"recent": self.recent_projects, "zoom_on": self.zoom_on, "ticks": self.ticks,
+                   "open": self.zoom_open}
         if session != self.session:
             self.session = session
             _write_session(session)
@@ -2031,11 +4276,13 @@ class NotesScreen(Screen):
     def on_mouse_move(self, event: events.MouseMove) -> None:
         """The focus follows the mouse, lazily (hill-client's Hover): into the part
         it moves over, and, inside hill-ops, into palace's pane from the panes
-        beside it, unless hill-ops's strip has the focus."""
+        beside it, unless hill-ops's strip has the focus, nor for a move made
+        before the focus went elsewhere and handled late, while palace was
+        busy (`mouse_made`, work/125)."""
         pane = _pane(event.widget)
         if not self.hover.moved(event.screen_offset, pane, pane is not None and pane.has_focus_within):
             return
-        if not self.app.app_focus and (self.app.client is None or not self.hover.take_focus()):
+        if not self.app.app_focus and (self.app.client is None or not self.hover.take_focus(self.app.mouse_made)):
             return
         self.focus_pane(pane)
 
@@ -2144,6 +4391,35 @@ class NotesScreen(Screen):
         self.update_header()
         self.query_one("#notes", NotesTree).focus()
 
+    def use_words(self, action: str, node: TreeNode | None = None) -> dict[str, Any]:
+        """What hill-ops's event log may hear of a use in the list besides its
+        name (work/113, hill-ops USED_CONTEXT): whether the list was zoomed
+        and how many lines it had; for a pick or a fold, what kind of line
+        it was on (`node`, else the cursor's), never which; for a work item,
+        whether it was your turn and where the Overview lists it (`top`,
+        `quiet` below its rule, or `no`); for a fold, which way it goes,
+        read before it does."""
+        tree = self.query_one("#notes", NotesTree)
+        words: dict[str, Any] = {"zoomed": "no" if self.zoomed is None else "yes", "lines": tree.last_line + 1}
+        if action not in ("select_cursor", "toggle_node", "tick", "open_session", "job_why"):
+            return words
+        node = tree.get_node_at_line(tree.cursor_line) if node is None else node
+        data = node.data if node is not None else None
+        if isinstance(data, Folder):
+            words["line"] = "folder" if "/" in data.path else "project"
+            if action == "toggle_node":
+                words["fold"] = "close" if node.is_expanded else "open"
+        elif data is not None and hasattr(data, "relpath"):
+            if WORK_ITEM.search(data.relpath):
+                words["line"] = "item"
+                turn = self.turns.get(data.path.resolve()) or {}
+                words["turn"] = "yours" if turn.get("who") == "pierre" else "other"
+                reason = self.overview_reason(data)
+                words["overview"] = "no" if reason is None else "quiet" if reason in QUIET else "top"
+            else:
+                words["line"] = "note"
+        return words
+
     def help_section(self) -> str:
         """The help section for the part with focus: List, Map, Calendar,
         Preview or Claude."""
@@ -2176,36 +4452,87 @@ class NotesScreen(Screen):
         self.update_header()
         self.query_one("#notes", NotesTree).focus()
 
+    def action_show_hidden(self) -> None:
+        """A click on *N done hidden* in the top line: the done items List →
+        Hide done items hides, as `:status hidden` shows them (work/165)."""
+        self.show_work("hidden")
+
     def action_work(self) -> None:
         """Work items in progress, and back to all notes."""
         self.show_work(None if self.work_filter == "progress" else "progress")
 
     def action_zoom(self) -> None:
-        """Zoom the list on the last projects selected in (List → Zoom on),
-        and back to the whole list, on the same note."""
+        """Zoom the list on the ticked projects and those with a session,
+        and back to the whole list, on the same note; only this switches
+        the zoom. With none ticked, tick the last projects selected in
+        first (List → Zoom on). Back on the whole list, every project folds
+        but the one the cursor is in, and those open in the zoom open again
+        the next time it's on."""
         if self.in_map:
             self.action_toggle_map()
-        if self.zoom is None:
-            zoom = zoom_groups(self.recent_projects, self.projects, self.pref(("notes", "zoom_on"), 3))
-            if not zoom:
-                self.notify("Nothing to zoom on yet: select a note in a project first", severity="warning")
-                return
-            self.zoom = zoom
+        zoom = self.zoom
+        if zoom is None:
+            if not self.ticks:
+                self.ticks = zoom_groups(self.recent_projects, self.projects, self.pref(("notes", "zoom_on"), 3))
+            if not self.ticks and not self._session_projects():
+                self.notify("Zoomed on nothing yet: tick a project (t), or start a session on one")
+            self.zoom_on = True
+            collapsed = self.collapsed - (self.zoom_projects() & set(self.zoom_open))
         else:
-            self.zoom = None
+            zoomed = {p for group in zoom for p in group}
+            self.zoom_open = sorted(p for p in zoomed if p in self.projects and p not in self.collapsed)
+            self.zoom_on = False
+            item = self.current_item
+            here = project_of(item.path if isinstance(item, Folder) else
+                              self.current.relpath if self.current else None, self.vault.root)
+            collapsed = self.collapsed | (set(self.projects) - {here})
+        if collapsed != self.collapsed:
+            self.collapsed = collapsed
+            self.save_collapsed()
+        self.keep_session()
         self.rebuild()
         self.query_one("#notes", NotesTree).focus()
 
+    def action_tick(self, project: str | None = None) -> None:
+        """Tick the project under the cursor, or `project`, into the zoom,
+        or out of it; the list and the Overview follow. Unticking the last
+        one leaves the zoom on, on the projects with a session or none. A
+        project ticked in opens its folder, but not those that count as one
+        with it; one ticked out closes it, with them."""
+        item = self.current_item
+        relpath = item.path if isinstance(item, Folder) else self.current.relpath if self.current else None
+        if project is None:
+            project = project_of(relpath, self.vault.root)
+        if project is None or project not in self.projects:
+            self.notify(f"No project “{project}” to tick" if project else "No project under the cursor to tick",
+                        severity="warning")
+            return
+        before = {p for group in self.ticks for p in group}
+        self.ticks = tick_groups(self.ticks, project, self.projects)
+        after = {p for group in self.ticks for p in group}
+        collapsed = (self.collapsed - ({project} & after - before)) | (before - after)
+        if collapsed != self.collapsed:
+            self.collapsed = collapsed
+            self.save_collapsed()
+        self.keep_session()
+        # On a note in a folder that closed, the cursor goes to the folder,
+        # as selecting the note would open it again.
+        here = project_of(relpath, self.vault.root)
+        self.rebuild(here if here in before - after else None)
+
     def rezoom(self) -> None:
-        """Zoom again, on as many projects as List → Zoom on says now."""
-        if self.zoom is not None:
-            self.zoom = zoom_groups(self.recent_projects, self.projects, self.pref(("notes", "zoom_on"), 3)) or None
+        """Tick the last projects selected in again, as many as List → Zoom
+        on says now, in place of those ticked."""
+        if self.ticks:
+            self.ticks = zoom_groups(self.recent_projects, self.projects, self.pref(("notes", "zoom_on"), 3))
+            self.keep_session()
         self.rebuild()
 
-    def rebuild(self) -> None:
-        """Draw the list again, on the same note or folder."""
+    def rebuild(self, select: str | None = None) -> None:
+        """Draw the list again, on the same note or folder, or on `select`."""
         item = self.current_item
-        self.build_tree(item.path if isinstance(item, Folder) else self.current.relpath if self.current else None)
+        self.build_tree(select or (item.path if isinstance(item, Folder) else
+                                   self.current.relpath if self.current else None))
         self.update_header()
         if self.app.client is not None:
             self.app.send_overview(self.overview())
@@ -2264,6 +4591,11 @@ class NotesScreen(Screen):
         self.apply_settings()
         self.app.send_panes()
 
+    def action_toggle_frontmatter(self) -> None:
+        shown = not self.pref(("notes", "frontmatter"), False)
+        self.set_pref(("notes", "frontmatter"), shown, False)
+        self.show_preview(self.current)
+
     def action_full_preview(self) -> None:
         """The preview at full width, and back; inside hill-ops, its pane takes
         the whole window, and back."""
@@ -2283,6 +4615,44 @@ class NotesScreen(Screen):
             self.active_tree().focus()
 
 
+HINTS = "hints.json"
+"""The hints' counts, in palace's state folder (PalaceApp._teach)."""
+IDLE_HELD = "restart-idle.json"
+"""The pair of commits an idle restart was last tried or kept on, in
+palace's state folder, so a restart that comes back on them doesn't loop
+(PalaceApp.check_idle_restart)."""
+IDLE_NOTICE = 60.0
+"""How long palace says it will restart when idle before it does, in seconds."""
+RESTART_IDLE_AFTER = 10
+"""Palace → Restart when idle after's default, in minutes."""
+
+
+@functools.cache
+def key_labels() -> dict[str, str]:
+    """Each action a key of palace's runs, by its name, and the key as the
+    strip and the help show it: `{"zoom": "z", "settings": ","}`."""
+    labels = {action_name(action): label for label, _, action in APP_KEYS}
+    for binding in (*NotesScreen.BINDINGS, *PalaceApp.BINDINGS):
+        labels.setdefault(action_name(binding.action), format_key(binding.key))
+    for key in PREVIEW_KEYS:
+        if key.action:
+            labels.setdefault(action_name(key.action), key.key)
+    return labels
+
+
+BARE_ELSEWHERE = ("search",)
+"""Commands whose bare line isn't their row's key: `:search` with no text
+shows all notes again, Esc's, not `/`'s (shorter_way)."""
+
+
+def shorter_way(name: str, by: str) -> tuple[str, str] | None:
+    """The key that does what a command line or a click did, and its
+    action, from docs/actions.md (hints.shorter_way)."""
+    if by == "command" and name.strip() in BARE_ELSEWHERE:
+        return None
+    return hints.shorter_way(name, by, hints.rows(), key_labels())
+
+
 def side_socket() -> Path:
     """Where palace's side panes join it: in hill-ops's folder for the session,
     or else a private folder of palace's own."""
@@ -2294,8 +4664,10 @@ def side_socket() -> Path:
     return Path(tempfile.gettempdir()) / f"palace-{os.getuid()}" / f"{pid}.sock"
 
 
-class PalaceApp(App):
+class PalaceApp(ChipClicks, App):
     """The notes screen. Its settings are in hill-ops's strip, under it."""
+
+    CSS = LINK_CSS
 
     BINDINGS = [
         Binding("comma", "settings", "Settings"),
@@ -2306,21 +4678,57 @@ class PalaceApp(App):
         Binding("alt+c", "claude", "Claude"),
     ]
 
+    async def on_event(self, event: events.Event) -> None:
+        # A move read from the terminal; what a screen gets is a copy,
+        # stamped as it's made, once palace gets to it (work/125).
+        if isinstance(event, events.MouseMove) and not event.is_forwarded:
+            self.mouse_made = event.time
+        await super().on_event(event)
+
     def __init__(self, folder: Path | None = None) -> None:
         super().__init__()
+        self.mouse_made: float | None = None
+        """When the last mouse move read from the terminal was made, by
+        time.monotonic(): the copy a screen gets is stamped once palace
+        gets to it (work/125, as the preview since work/081)."""
         self.prefs = instance_prefs(palace_config_path())
-        self.vault = Vault(folder or vault_path())
+        self.vault = Vault(folder or vault_path(), suffixes=(".md", ".ans"))
         docs = str(README) if README.is_file() else None
         commands, help, tree = offered(self.vault.root)
-        self.client = Client.from_env("palace", str(PROFILE), APP_KEYS, commands, help, docs, tree)
+        self.client = Client.from_env("palace", str(PROFILE), APP_KEYS, commands, help, docs, tree, _version(),
+                                      tabs=TABS)
         """The channel to hill-ops's strip; None outside hill-ops."""
+        self.one_pane = False
+        """Whether hill-ops shows one pane at a time, as on a phone (its
+        `layout.mode`, work/127): no calendar and no preview of palace's own,
+        and the list's lines keep to its width."""
+        self.tab_mark = ""
+        """The mark last put on hill-ops's Claude tab (send_tab_mark); a
+        fresh peer starts with none."""
         self.questions: dict[int, Callable[[str | None], None]] = {}
+        self.hints: hints.Hints | None = None
+        """How often each action was taken the long way (_teach), read at its first."""
+        self.go_queue: list[tuple[str, str]] = []
+        """The items given a go whose sessions wait to start, with the go's
+        kind; each is claimed when its turn comes (go_next)."""
+        self.go_claiming: str | None = None
+        """The item go_next is claiming now, before its session starts."""
+        self.go_wait: str | None = None
+        """What go_claiming waits on, `claiming` or `checking`, for the top line (claim_text, work/154)."""
+        self.go_started: dict[str, list] = {}
+        """The sessions a go started, by key: [when, seen answering yet]."""
         """What to do with the answer to each question asked on the strip."""
         self.sides: Sides | None = None
         """The panes palace runs beside it inside hill-ops, and talks to."""
         self.focus_role = "palace"
         """Which of palace's panes had the focus last: "palace", or a side
         pane's role ("preview")."""
+        self.clicked: str | None = None
+        """The part a click was in, List or Map, when the next action is the
+        click's, for hill-ops's event log."""
+        self.warned = False
+        """A warning or an error was shown while run_action ran an action:
+        it couldn't act, for hill-ops's event log (`outcome: noop`)."""
         self.over: Callable[[], None] | None = None
         """What to do once the program hill-ops runs over the side panes, such
         as micro, has exited; None while none runs."""
@@ -2329,6 +4737,10 @@ class PalaceApp(App):
         """A change to palace's code leaves it a restart pending."""
         self.sides_pending: set[str] = set()
         """The side panes that said they have a restart pending."""
+        self.idle_at: float | None = None
+        """When palace restarts, idle, once its notice is up (check_idle_restart)."""
+        self.idle_seen = 0.0
+        """The window's last activity when the notice went up: a newer one keeps palace."""
         self.sessions: dict[str, str] = {}
         """Each session in Claude's pane that runs Claude, by its key (a
         work item's path, else a project's folder): "idle", "answering" or
@@ -2340,6 +4752,9 @@ class PalaceApp(App):
         (claude.cold_at), for the timer's look."""
         self.project_sessions: dict[Path, str] = {}
         """The sessions on a project rather than a work item, by its folder."""
+        self.desk_notes: dict[str, Path] = {}
+        """The note each session on a project was started on, by its key,
+        for its white STAR (claude.desk_note)."""
         self.claude: tuple[str, str] | None = None
         """The session Claude's pane shows, and its folder (claude.talk_key)."""
         self.claude_timer: Timer | None = None
@@ -2349,6 +4764,10 @@ class PalaceApp(App):
         Claude's pane doesn't follow it, and stays on the session that
         asked, until another note is selected (follow_note)."""
         self.claude_states: dict[str, dict] = {}
+        self.live_apart: dict[str, dict] = {}
+        """The Claude sessions live on this machine that aren't palace's own
+        (own_sessions), by id, as claude._live_sessions gives them: read
+        with how palace's stand, each CLAUDE_SECONDS (check_claude)."""
         """How each session stood when palace last read them (check_claude)."""
         self.write_backs: dict[str, float] = {}
         """Each session's last question (its `asked`) that palace has seen
@@ -2360,6 +4779,38 @@ class PalaceApp(App):
         self.restarting: int | None = None
         """RESTART or RESTART_ALL once `:restart` asked for it: palace
         exits so, once it's idle."""
+        self.stopping = threading.Event()
+        """Set as palace exits: the scripts running off the screen stop
+        (_run_stoppable), so that palace ends at once (work item 109)."""
+        self.scripts_running: dict[str, list[Callable[[], None]]] = {}
+        """The scripts `:sync` or `:scan` runs now, by name, each with what
+        to do once it's done (run_script)."""
+        record = read_record()
+        self.paused: dict[str, dict] = {key: entry for key, entry in record.items() if _parked(entry)}
+        """The sessions to carry on, by key, until a session runs there
+        again (claude.read_record): those `:pause` parked, and those a crash
+        cut off (`cut`, keep_record)."""
+        self.cut_off: dict[str, dict] | None = {key: entry for key, entry in record.items() if not _parked(entry)}
+        """The sessions the record says were running, until palace first
+        reads how they stand (keep_record): a crash cut off those that no
+        longer do. Read now, before keep_record writes the record anew."""
+        self.cut_running: dict[str, int] = {}
+        """The sessions a crash cut off whose old program still runs, by key,
+        with its pid (claude.programs_on): out of hill-ops's reach after a
+        `kill -9` of it, say. Looked for as palace finds them, then each
+        minute while there are any (look_cut)."""
+        self.cut_looked = False
+        """Whether look_cut has looked yet, so that cut_running can be
+        trusted (unpark_finished)."""
+        self.record_kept: dict[str, dict] | None = None
+        """The record of the sessions as palace last wrote it (keep_record)."""
+        self.pausing: dict | None = None
+        """While `:pause` runs: when it started or last asked (`window`),
+        when it typed the write-back into each session (`typed`), when it
+        stopped each (`stopped`), and whether its question is open
+        (`asking`)."""
+        self.pause_said = ""
+        """What palace's top line last said of the pause (pause_text)."""
 
     def get_default_screen(self) -> Screen:
         return NotesScreen()
@@ -2371,6 +4822,7 @@ class PalaceApp(App):
         self.apply_prefs()
         self.code = CodeWatch()
         self.set_interval(CHECK_SECONDS, self.check_code)
+        self.set_interval(CHECK_SECONDS, self.check_idle_restart)
         if self.client is not None:
             self.client.on("settings.changed", self.settings_changed)
             self.client.on("run", self.run_from_strip)
@@ -2378,6 +4830,8 @@ class PalaceApp(App):
             self.client.on("answer", self.answered)
             self.client.on("over.done", self.over_done)
             self.client.on("overview.pick", self.overview_picked)
+            self.client.on("layout.mode", self.layout_mode)
+            self.client.on_hello(self.said_hello)
             self.run_worker(self.client.run(), exit_on_error=False)
             self.sides = Sides(side_socket(), self.side_said, self.sides_changed)
             try:
@@ -2395,7 +4849,24 @@ class PalaceApp(App):
             self.check_claude()
             self.set_interval(CLAUDE_SECONDS, self.check_claude)
 
+    def exit(self, result: Any = None, return_code: int = 0, message: Any = None) -> None:
+        """Exit as Textual does, and stop the scripts running off the screen
+        meanwhile: `App.run()` waits for their threads (work item 109). Each
+        one stopped is said to hill-ops's event log, the one place it can be
+        read once palace has gone."""
+        super().exit(result, return_code, message)
+        if not self.stopping.is_set():
+            why = "restarted" if return_code in (RESTART, RESTART_ALL) else "quit"
+            for name in self.scripts_running:
+                self.report(f"{name} stopped: palace {why}")
+        self.stopping.set()
+
     async def on_unmount(self) -> None:
+        self.stopping.set()  # also on a way out that doesn't go through exit()
+        if self.return_code in (0, RESTART_ALL) and self.record_kept is not None:
+            # Quit, the sessions end with hill-ops: the record keeps only those
+            # :pause parked. A restart of palace alone keeps them running.
+            write_record(self.paused | (self.park_restarted() if self.return_code == RESTART_ALL else {}))
         if self.sides is not None:
             await self.sides.stop()
 
@@ -2422,6 +4893,12 @@ class PalaceApp(App):
             claude = pane_spec(*self.claude, done=self.claude_done(key), mirror=self.claude_mirror(key))
         self.client.send("panes", view=view, claude=claude)
 
+    def parked_mark(self, key: str) -> str:
+        """CUT for a session a crash cut off, PAUSED for one :pause parked,
+        else nothing."""
+        entry = self.paused.get(key)
+        return "" if entry is None else CUT if entry.get("cut") else PAUSED
+
     def claude_mirror(self, key: str) -> str | None:
         """The machine `key`'s project is worked on, when this one keeps it
         as a mirror (read_mirrors), so that its pane offers no session: one
@@ -2430,17 +4907,18 @@ class PalaceApp(App):
         return next((host for folder, host in read_mirrors().items() if path == folder or folder in path.parents), None)
 
     def claude_done(self, key: str) -> bool:
-        """Whether `key`'s item is done and pushed (violet), so that its
-        pane offers no session: palace would wrap it at once (wrap_done)."""
+        """Whether `key`'s item is done or dropped, and pushed (finished),
+        so that its pane offers no session: palace would wrap it at once
+        (wrap_done)."""
         if (notes := self.get_screen_notes()) is None:
             return False
         note = next((n for n in notes.notes if str(n.path) == key), None)
-        return note is not None and notes.mark(note) == "done"
+        return note is not None and notes.finished(note)
 
     def side_spec(self, role: str) -> dict[str, Any]:
         """The program for a side pane, as hill-ops runs it."""
         assert self.sides is not None
-        argv = [sys.executable, "-m", "hill", f"_{role}", str(self.sides.path)]
+        argv = [*pane_command(), f"_{role}", str(self.sides.path)]
         return {"name": role, "argv": argv, "cwd": str(self.vault.root)}
 
     # -- Claude's pane (claude.py) --
@@ -2464,7 +4942,8 @@ class PalaceApp(App):
     def show_claude(self, key: str, cwd: str) -> None:
         """Show `key`'s session in Claude's pane, which runs in `cwd`. The one
         shown before keeps running out of sight, unless Claude never
-        started there: then there's nothing to keep."""
+        started there: then there's nothing to keep. One whose pane has
+        launched Claude counts as started, before its hooks say so."""
         self.claude_timer = None
         before = self.claude
         if before == (key, cwd):
@@ -2472,8 +4951,11 @@ class PalaceApp(App):
         self.claude = (key, cwd)
         keep_shown(key, cwd)
         self.send_panes()
-        if before is not None and before[0] != key and state_of(before[0]).get("state") is None:
-            self.end_claude(before[0])
+        self.send_tab_mark()
+        if before is not None and before[0] != key:
+            entry = state_of(before[0])
+            if entry.get("state") is None and not entry.get("launched"):
+                self.end_claude(before[0])
 
     def end_claude(self, key: str) -> None:
         """Stop `key`'s session's program in Claude's pane, shown or not."""
@@ -2487,11 +4969,32 @@ class PalaceApp(App):
             keep_shown(None, None)
         if self.sessions.pop(key, None) is not None and (notes := self.get_screen_notes()) is not None:
             notes.reload(quiet=True)
+        self.send_tab_mark()
 
     def claude_runs(self, entry: dict) -> bool:
         """Whether a session's program still runs in the pane it said."""
         pane = entry.get("pane")
         return bool(pane) and self.tmux("display", "-p", "-t", str(pane), "#{pane_pid}") == str(entry.get("pid"))
+
+    def own_sessions(self) -> set[str]:
+        """The ids of palace's own sessions, those its Claude's pane runs:
+        each one whose state file says it runs or was launched, by the id
+        its hooks gave and the one its item names (a launch not yet heard
+        from writes `session:` first). Not one that ended: resumed in a
+        terminal, it's another program's."""
+        own: set[str] = set()
+        for key, entry in self.claude_states.items():
+            if entry.get("state") or entry.get("launched"):
+                if isinstance(entry.get("session"), str):
+                    own.add(entry["session"])
+                if (named := session_of(key)) is not None:
+                    own.add(named)
+        return own
+
+    def held_by(self, note: Note) -> dict | None:
+        """The live session not palace's own that holds a work item, read
+        now, not from the list's marks (claude._held_by), else None."""
+        return _held_by(str(note.path), self.own_sessions())
 
     def check_claude(self) -> None:
         """Read how Claude's sessions stand, for the list's marks: palace
@@ -2502,12 +5005,21 @@ class PalaceApp(App):
         states, before = read_states(), self.claude_states
         self.claude_states = states
         notes = self.get_screen_notes()
+        mounted = notes is not None and notes.is_mounted
+        held = notes.held_items() if mounted else {}
+        own = self.own_sessions()
+        self.live_apart = {sid: info for sid, info in _live_sessions().items() if sid not in own}
+        if mounted and notes.held_items() != held:
+            notes.reload(quiet=True)  # an & came, went, or turned busy or idle
         for key, entry in states.items():
             if (path := selected(key, str(entry.get("cwd") or key))) is not None and notes is not None:
                 notes.select_path(path, follow=False)
+            if (line := band_line(key)) is not None and notes is not None:
+                notes.band_asked(key, line)
         if self.claude is not None and self.claude[0] in before and self.claude[0] not in states:
-            # The program shown has ended: after Claude, such as by /exit,
-            # it's offered again, to carry the session on; else the place stays empty.
+            # The program shown has gone while Claude ran on it: it's offered
+            # again, to carry the session on; else (Ctrl-d) the place stays empty.
+            # Once Claude ends, the program itself offers it again (claude.run_pane).
             if before[self.claude[0]].get("state") is not None and self.client is not None:
                 self.client.send("panes.end", names=[pane_name(self.claude[0])])  # in case hill-ops hasn't seen it end
                 self.send_panes()
@@ -2526,15 +5038,315 @@ class PalaceApp(App):
                 self.overview_minute = minute
                 if self.sessions and self.client is not None:
                     self.send_overview(notes.overview())  # its timers
+                self.look_cut()  # first, for wrap_done's unpark_finished
                 notes.wrap_done()  # those idle long enough to park
-        if sessions != self.sessions:
+        desk_notes = self.read_desk_notes(states, notes)
+        if sessions != self.sessions or desk_notes != self.desk_notes:
+            # Those you ended yourself (/exit, Ctrl-d), not with /clear: the
+            # Overview's top is selected in their place (select_top).
+            closed = [key for key in self.sessions if key not in sessions
+                      and (states.get(key) or {}).get("ended") not in (None, "clear")]
+            zoomed = notes.zoom_projects() if notes is not None and notes.is_mounted else set()
             self.sessions = sessions
             self.project_sessions = {Path(key).resolve(): key for key in sessions if not WORK_ITEM.search(key)}
+            self.desk_notes = desk_notes
             if notes is not None and notes.is_mounted:
                 notes.reload(quiet=True)
                 notes.wrap_done()
+                for key in closed:
+                    notes.select_top(key)
+                notes.fold_left(zoomed)
+        pausing, only = self.pausing is not None, self.pausing["only"] if self.pausing is not None else None
+        if notes is not None and pausing:
+            self.pause_tick(states, notes)
+        if notes is not None and (not pausing or only is not None):
+            # The sessions :pause this isn't pausing carry on as ever.
+            self.write_back({key: entry for key, entry in states.items() if only is None or key not in only}, notes)
         if notes is not None:
-            self.write_back(states, notes)
+            self.park_ended(states, notes)
+        self.keep_record(states)
+        self.send_tab_mark()
+        self.go_next()
+
+    def park_ended(self, states: dict[str, dict], notes: NotesScreen) -> None:
+        """Park the sessions you ended yourself (/exit, Ctrl-d), not with
+        /clear, on an item that has a next step (claude.next_step): the
+        record keeps them, `exited`, as :pause would, so that the PAUSED brings
+        you back to them. A session running there again takes its place."""
+        for key, entry in states.items():
+            if entry.get("state") or entry.get("ended") in (None, "clear") or key in self.paused:
+                continue
+            if key in self.sessions or not next_step(key):
+                continue
+            note = next((n for n in notes.notes if str(n.path) == key), None)
+            doing = note is not None and note.status == "doing"
+            self.paused[key] = self.parked_entry(key, entry, doing, last_commit_at(Path(key)) if doing else None)
+            self.paused[key]["exited"] = True
+
+    def park_restarted(self) -> dict[str, dict]:
+        """The record's entries for the sessions running as `:restart all`
+        ends them with hill-ops, at once, without a write-back: an idle one
+        parked (`restarted`), so that its PAUSED brings you back to it; one
+        answering or asking you something as it ran, so that the next start
+        finds it cut off mid-turn (keep_record), and its first question
+        checks what the turn left. The Notes screen has gone by then, so an
+        item's status is read from its file, and how each session stands
+        from its state file, fresh: a turn begun since the last poll is cut
+        off too."""
+        record, states = {}, read_states()
+        for key in self.sessions:
+            entry = states.get(key) or self.claude_states.get(key, {})
+            if entry.get("state") in ("answering", "asks"):
+                record[key] = {field: entry.get(field) for field in ("session", "cwd", "state", "since")}
+                continue
+            try:
+                doing = WORK_ITEM.search(key) is not None and parse(Path(key).read_text())[0].get("status") == "doing"
+            except (OSError, ValueError):
+                doing = False
+            record[key] = self.parked_entry(key, entry, doing, last_commit_at(Path(key)) if doing else None)
+            record[key]["restarted"] = True
+        return record
+
+    def keep_record(self, states: dict[str, dict]) -> None:
+        """Write the record of this hill-ops's sessions, when it changed: those
+        running, and those to carry on (paused). A session running again on
+        a key there takes its place. The first time, those the record said
+        were running and that have no pane now (`states`, hill-ops's folder
+        for its run, which a new hill-ops starts empty) were cut off by a
+        crash, a reboot, or hill-ops killed: a quit or :pause would have
+        taken them out of the record. palace alone restarted finds its
+        sessions running still."""
+        found = False
+        if self.cut_off is not None:
+            now = time.time()
+            for key, entry in self.cut_off.items():
+                if key not in states and key not in self.paused:
+                    self.paused[key] = {"session": entry.get("session"), "cwd": entry.get("cwd") or key, "cut": now,
+                                        "state": entry.get("state"), "since": entry.get("since")}
+                    found = True
+            self.cut_off = None
+            if found:
+                self.look_cut(reload=False)
+        for key in self.sessions:
+            self.paused.pop(key, None)
+        record = {key: {field: states.get(key, {}).get(field) for field in ("session", "cwd", "state", "since")}
+                  for key in self.sessions}
+        record |= {key: entry for key, entry in self.paused.items() if key not in record}
+        if record != self.record_kept:
+            changed = found or self.record_kept is not None and set(self.paused) != {
+                key for key, entry in self.record_kept.items() if _parked(entry)}
+            self.record_kept = record
+            write_record(record)
+            if changed and (notes := self.get_screen_notes()) is not None and notes.is_mounted:
+                notes.reload(quiet=True)  # the Overview's paused lines
+
+    def look_cut(self, reload: bool = True) -> None:
+        """Look for the old programs of the sessions a crash cut off, which
+        their help names (cut_running): one `ps`, and none while there are
+        no such sessions. The list's lines are made again when it changed."""
+        cut = [key for key, entry in self.paused.items() if entry.get("cut")]
+        running = {key: found[0][0] for key, found in programs_on(cut).items()} if cut else {}
+        self.cut_looked = True
+        if running != self.cut_running:
+            self.cut_running = running
+            if reload and (notes := self.get_screen_notes()) is not None and notes.is_mounted:
+                notes.reload(quiet=True)
+
+    # -- :pause --
+
+    def pause(self, arg: str = "") -> None:
+        """`:pause`: wait for each of Claude's sessions to be idle, have each
+        on a `doing` item that needs it write the item back (PAUSE), park
+        them, then sync and quit; the next start shows them in the
+        Overview, to carry on. While it waits, `:pause` again stops it, and
+        widens a `:pause this` to all. `:pause this`: the same for the
+        selected note's session alone (`only`), and palace stays up; again
+        on it, it stops pausing it."""
+        notes = self.get_screen_notes()
+        if arg not in ("", "this"):
+            self.notify(f":pause takes this or nothing, not {arg}", severity="warning")
+            return
+        if self.client is None or self.sides is None:
+            self.notify(":pause needs Claude's sessions beside palace, inside hill-ops", severity="warning")
+            return
+        if arg == "this":
+            if notes is None or notes.current is None:
+                return
+            key = talk_key(notes.note_info(notes.current))
+            if key not in self.sessions:
+                self.notify(f"{key_name(key)} has no session to pause", severity="warning")
+                return
+            if self.pausing is None:
+                self.pausing = {"window": time.time(), "typed": {}, "stopped": {}, "released": set(), "asking": False,
+                                "only": {key}}
+            elif self.pausing["only"] is None:
+                self.notify(":pause is pausing every session already")
+            elif key in self.pausing["only"]:
+                self.pausing["only"].discard(key)
+                self.notify(f"Stopped pausing {key_name(key)}: it carries on")
+                if not self.pausing["only"]:
+                    self.pausing = None
+            else:
+                self.pausing["only"].add(key)
+            if self.pausing is not None:
+                self.check_claude()
+        elif self.pausing is not None and self.pausing["only"] is not None:
+            self.pausing["only"] = None
+            self.notify("Pausing every session now, then quitting")
+            self.check_claude()
+        elif self.pausing is not None:
+            self.pausing = None
+            self.notify("Stopped pausing: the sessions parked stay parked, the others carry on")
+        else:
+            self.pausing = {"window": time.time(), "typed": {}, "stopped": {}, "released": set(), "asking": False,
+                            "only": None}
+            self.check_claude()
+        if notes is not None and notes.is_mounted:
+            notes.update_header()
+
+    def pause_tick(self, states: dict[str, dict], notes: NotesScreen) -> None:
+        """One step of `:pause`, each time palace reads the sessions: what
+        each does next (claude.pause_step), the question once Palace → Pause
+        asks after has gone by, and the quit once none is left."""
+        pausing = self.pausing
+        assert pausing is not None
+        now = time.time()
+        waiting = []
+        only = pausing["only"]
+        for key, entry in list(states.items()):  # parking one takes it out (end_claude)
+            if not entry.get("state") or key not in self.sessions or only is not None and key not in only:
+                continue
+            note = next((n for n in notes.notes if str(n.path) == key), None)
+            doing = note is not None and note.status == "doing"
+            committed = last_commit_at(Path(key)) if doing else None
+            typed, stopped = pausing["typed"].get(key), pausing["stopped"].get(key)
+            if stopped is not None and typed is None and entry.get("state") == "answering":
+                # Its turn was stopped, and no hook says so: give it a moment, then the write-back.
+                if now - stopped >= PAUSE_STOP_WAIT:
+                    pausing["typed"][key] = now
+                    self.type_into(entry, PAUSE_CUT)
+                waiting.append(key)
+                continue
+            step = pause_step(entry, doing, committed, typed, hosted=key not in pausing["released"])
+            if step == "write":
+                pausing["typed"][key] = now
+                self.type_into(entry, PAUSE)
+                waiting.append(key)
+            elif step == "wait":
+                waiting.append(key)
+            else:
+                self.park(key, entry, doing, committed)
+        said = self.pause_text().plain
+        if said != self.pause_said:
+            self.pause_said = said
+            notes.update_header()
+        if not waiting and only is not None:
+            self.pausing = None
+            names = ", ".join(sorted(key_name(key) for key in only))
+            self.notify(f"Paused {names}: {'its session is' if len(only) == 1 else 'their sessions are'} parked")
+            notes.update_header()
+            return
+        if not waiting:
+            self.pausing = None
+            parked = sum(not entry.get("cut") for entry in self.paused.values())
+            self.notify(f"Paused: {parked} session{'s' if parked != 1 else ''} parked; syncing, then quitting")
+            self.run_script("sync", "--pull", then=self.exit)
+            return
+        minutes = self.pref(("claude", "pause_asks_after"), PAUSE_ASKS_AFTER)
+        if minutes and not pausing["asking"] and now - pausing["window"] >= minutes * 60:
+            pausing["asking"] = True
+            count = f"{len(waiting)} session{'s' if len(waiting) != 1 else ''}"
+            self.ask(f"{count} still at work after {minutes} minutes: Ret stops them, noting it in their items; "
+                     f"Esc waits {minutes} more", "stop", lambda answer: self.pause_answered(answer, waiting))
+
+    def pause_answered(self, answer: str | None, keys: list[str]) -> None:
+        """The answer to `:pause`'s question: stop the sessions still at work
+        (Escape), each to write its item back after (PAUSE_CUT); one
+        asking you something, or stopped once already, is parked as it is.
+        No answer waits as long again."""
+        pausing = self.pausing
+        if pausing is None:
+            return
+        pausing["asking"], pausing["window"] = False, time.time()
+        if not answer:
+            return
+        notes = self.get_screen_notes()
+        states = read_states()
+        for key in keys:
+            entry = states.get(key)
+            if entry is None or key not in self.sessions:
+                continue
+            note = next((n for n in notes.notes if str(n.path) == key), None) if notes is not None else None
+            doing = note is not None and note.status == "doing"
+            if entry.get("state") == "asks" or key in pausing["stopped"]:
+                self.park(key, entry, doing, last_commit_at(Path(key)) if doing else None, cut=True)
+            elif entry.get("state") == "idle" and hosts_work(entry):
+                pausing["released"].add(key)  # what it hosts dies as it parks, after its write-back
+            elif entry.get("state") == "answering" and (pane := entry.get("pane")):
+                pausing["stopped"][key] = time.time()
+                pausing["typed"].pop(key, None)
+                self.tmux("send-keys", "-t", str(pane), "Escape")
+
+    def park(self, key: str, entry: dict, doing: bool, committed: float | None, cut: bool = False) -> None:
+        """Park `key`'s session for `:pause`: its program stops, and the record
+        keeps it, with whether its item was written back (committed since
+        your last question; None for a session on a project, which has no
+        item), and whether it was `cut` off asking you something."""
+        self.paused[key] = self.parked_entry(key, entry, doing, committed, cut)
+        self.end_claude(key)
+
+    def parked_entry(self, key: str, entry: dict, doing: bool, committed: float | None, cut: bool = False) -> dict:
+        """The record's entry for `key`'s session, parked now (park)."""
+        asked = entry.get("asked")
+        unwritten = doing and isinstance(asked, (int, float)) and (committed is None or committed < asked)
+        written = not (unwritten or cut) if WORK_ITEM.search(key) else None  # a project's: palace can't tell
+        parked = {"session": entry.get("session"), "cwd": entry.get("cwd") or key, "paused": time.time(),
+                  "written": written}
+        if cut and entry.get("state") == "asks":
+            parked["asking"] = True
+        return parked
+
+    def type_into(self, entry: dict, text: str) -> None:
+        """Type `text` into a session's pane, and Ret."""
+        if pane := entry.get("pane"):
+            self.tmux("send-keys", "-t", str(pane), "-l", text)
+            self.tmux("send-keys", "-t", str(pane), "Enter")
+
+    def pause_text(self) -> Text:
+        """What palace's top line says while `:pause` waits."""
+        if self.pausing is None:
+            return Text()
+        if (only := self.pausing["only"]) is not None:
+            names = ", ".join(sorted(key_name(key) for key in only))
+            return Text(f"pausing {names} · :pause this stops pausing it", style=PENDING)
+        states = {key: state for key, state in self.sessions.items()}
+        asks = sum(state == "asks" for state in states.values())
+        words = f"pausing: waiting on {len(states)} session{'s' if len(states) != 1 else ''}"
+        words += f", {asks} asking you something" if asks else ""
+        return Text(words + " · :pause stops pausing", style=PENDING)
+
+    def read_desk_notes(self, states: dict[str, dict], notes: NotesScreen | None) -> dict[str, Path]:
+        """The note each session on a project was started on (claude.desk_note).
+        palace takes the note selected as `claude` starts there, within
+        DESK_NOTE_WITHIN, when it's in the project and isn't a work item;
+        the session keeps it while it lasts, after restarts too. One whose
+        start palace didn't see has none, and its README has its STAR."""
+        found: dict[str, Path] = {}
+        for key, entry in states.items():
+            session = entry.get("session")
+            if WORK_ITEM.search(key) or not isinstance(session, str) or not session:
+                continue
+            note = desk_note(key, session)
+            started = entry.get("started")
+            current = notes.current if notes is not None and notes.is_mounted else None
+            if note is None and isinstance(started, (int, float)) and time.time() - started < DESK_NOTE_WITHIN \
+                    and current is not None and not WORK_ITEM.search(current.relpath) \
+                    and Path(key).resolve() in current.path.resolve().parents:
+                note = str(current.path)
+                keep_desk_note(key, session, note)
+            if note is not None:
+                found[key] = Path(note).resolve()
+        return found
 
     def write_back(self, states: dict[str, dict], notes: NotesScreen) -> None:
         """Ask each session on a `doing` item, idle a while since your last
@@ -2571,6 +5383,83 @@ class PalaceApp(App):
             if (notes := self.get_screen_notes()) is not None:
                 notes.update_header()
 
+    def last_activity(self) -> float | None:
+        """When a key or click last reached the window, from any client
+        attached (the Mac's, the phone's): tmux's newest client_activity; 0
+        with none attached; None when tmux can't be asked."""
+        try:
+            listed = subprocess.run(["tmux", "list-clients", "-F", "#{client_activity}"],
+                                    capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if listed.returncode != 0:
+            return None
+        return max((int(t) for t in listed.stdout.split() if t.isdigit()), default=0)
+
+    def check_idle_restart(self) -> None:
+        """Restart onto new code once you've been away (hill-ops work/053):
+        with a restart pending from a live checkout (from the tree, an
+        uncommitted edit would restart it), no session at work, nothing over
+        the side panes and no key or click in the window for Palace → Restart
+        when idle after, palace says so on its top line and its tab for
+        IDLE_NOTICE seconds, then restarts as `:restart` does. A key or click
+        meanwhile keeps it until new commits. Tried or kept once per pair of
+        commits (IDLE_HELD), which outlives the restart, so one that comes back
+        on the same commits doesn't loop. The event log hears both, `by idle`.
+        A change to hill-ops's own code restarts it all, as `:restart all`,
+        only while no Claude session runs in palace (all parked, or none),
+        since an idle session's background task would die with it; it's tried
+        once per pair apart from palace's own restart."""
+        minutes = self.pref(("restart", "idle_after"), RESTART_IDLE_AFTER)
+        live = self.code is not None and self.code.live is not None
+        everything = bool(minutes and live and not self.sessions and self.code.ops_changed())
+        ready = bool(minutes and (self.pending or everything) and self.restarting is None and self.over is None
+                     and live and not any(state in ("answering", "asks") for state in self.sessions.values()))
+        heads = [*self.code.heads(), *(["all"] if everything else [])] if ready and self.code is not None else None
+        activity = self.last_activity() if heads is not None and heads != self._idle_held() else None
+        if activity is None:
+            self._idle_notice(None)
+        elif self.idle_at is None:
+            if time.time() - activity >= minutes * 60:
+                self.idle_seen = activity
+                self._idle_notice(time.time() + IDLE_NOTICE)
+        elif activity > self.idle_seen:
+            self._idle_hold(heads, "kept")
+            self.used("restart_kept", "idle", "List")
+            self._idle_notice(None)
+        elif time.time() >= self.idle_at:
+            self._idle_hold(heads, "restarted")
+            self.used("restart", "idle", "List")
+            self.restart(everything=heads is not None and heads[-1:] == ["all"])
+        else:
+            self._idle_notice(self.idle_at)  # the count goes down
+
+    def _idle_held(self) -> list[str] | None:
+        try:
+            held = json.loads((state_home() / IDLE_HELD).read_text()).get("held")
+        except (OSError, ValueError, AttributeError):
+            return None
+        return held if isinstance(held, list) else None
+
+    def _idle_hold(self, heads: list[str] | None, did: str) -> None:
+        """Remember the pair, and whether palace `restarted` onto it or was
+        `kept` (hill-ops's work/053/check reads it)."""
+        try:
+            state_home().mkdir(parents=True, exist_ok=True)
+            (state_home() / IDLE_HELD).write_text(json.dumps({"held": heads, "did": did}))
+        except OSError:
+            pass
+
+    def _idle_notice(self, at: float | None) -> None:
+        """Put up, move on or take down the idle restart's notice: the top
+        line, and a mark on palace's tab, in sight while one pane shows at a
+        time and the top line may not be."""
+        was, self.idle_at = self.idle_at, at
+        if (was is None) != (at is None) and self.client is not None:
+            self.client.send("tab.mark", tab="app", mark="↻" if at is not None else "")
+        if (was is not None or at is not None) and (notes := self.get_screen_notes()) is not None:
+            notes.update_header()
+
     def restart(self, everything: bool = False) -> None:
         """`:restart`: restart the panes with a restart pending, each once
         it's idle, palace's own through palace-loop; or, for `everything`,
@@ -2599,10 +5488,31 @@ class PalaceApp(App):
         elif (notes := self.get_screen_notes()) is not None:
             notes.update_header()
 
+    def claim_text(self) -> Text:
+        """What palace's top line says while a go's claim is in flight, or a
+        resume's check at origin (go_claiming, work/154): the fetch, commit
+        and push take seconds, and the list moves to the item once they're
+        done."""
+        if self.go_claiming is None or self.go_wait is None:
+            return Text()
+        name = key_name(self.go_claiming)
+        if self.go_wait == "checking":
+            return Text(f"checking {name} at origin…", style=PENDING)
+        return Text(f"claiming {name}…", style=PENDING)
+
+    def _go_wait_said(self, path: str | None, wait: str | None) -> None:
+        """Set what go_claiming waits on and say it in the list's top line."""
+        self.go_claiming, self.go_wait = path, wait
+        if (notes := self.get_screen_notes()) is not None:
+            notes.update_header()
+
     def restart_text(self) -> Text:
         """What palace's top line says of its restart, if one is pending."""
         if self.restarting is not None and self.over is not None:
             return Text("restart once micro or the shell closes", style=PENDING)
+        if self.idle_at is not None and self.restarting is None:
+            left = max(0, round(self.idle_at - time.time()))
+            return Text(f"restarting onto new code in {left} s: any key keeps it", style=PENDING)
         return restart_hint("app.restart_pending") if self.pending else Text()
 
     def action_restart_pending(self) -> None:
@@ -2631,6 +5541,9 @@ class PalaceApp(App):
             self.focus_role = role
         elif method == "key":
             self.side_key(role, str(params.get("action") or ""))
+        elif method == "used":
+            on = {"on": params["on"]} if params.get("on") in HIT_NOTHING else {}
+            self.used(str(params.get("action") or ""), str(params.get("by") or "key"), role.capitalize(), **on)
         elif method == "error":
             self.report(str(params.get("what") or ""))
         elif method == "pending":
@@ -2655,8 +5568,14 @@ class PalaceApp(App):
             "shell": self.action_shell,
             "quit": self.exit,
             "next_pane": self.action_focus_next,
+            "work_next": self.action_work_next,
+            "job_start": self.action_job_start,
         }
-        if action in actions:
+        if (pick := action.removeprefix("desk_pick:")) != action and pick.isdigit():  # work/141
+            self.used("desk_pick", "click", role.capitalize())
+            notes.desk_pick(int(pick))
+        elif action in actions:
+            self.used(action, "click" if action in CLICK_ONLY else "key", role.capitalize())
             actions[action]()
 
     def on_app_focus(self, _event: events.AppFocus) -> None:
@@ -2701,11 +5620,78 @@ class PalaceApp(App):
             self.overview_sent = overview
             self.client.send("overview", **overview)
 
+    def said_hello(self) -> None:
+        """hill-client said hello again, to a fresh peer that has no overview
+        (after the strip restarted or the socket dropped): send the last one
+        again, unchanged (work/128)."""
+        if self.client is not None and self.overview_sent is not None:
+            self.client.send("overview", **self.overview_sent)
+        self.tab_mark = ""  # the fresh peer has none
+        self.send_tab_mark()
+
+    def layout_mode(self, params: dict) -> None:
+        """hill-ops shows the panes side by side (`columns`) or one at a
+        time (`one`, below Layout → One pane below): one at a time, the list
+        takes the window, without the calendar or a preview of palace's own,
+        and its lines keep to its width (work/127). The settings stay as
+        they are."""
+        one = params.get("mode") == "one"
+        if one == self.one_pane:
+            return
+        self.one_pane = one
+        if (notes := self.get_screen_notes()) is not None and notes.is_mounted:
+            for tree in notes.query(NotesTree):
+                if not isinstance(tree, MapTree):
+                    tree.guide_depth = ONE_PANE_GUIDES if one else GUIDES
+            notes.apply_settings()
+            notes.reload(quiet=True)
+
+    def send_tab_mark(self) -> None:
+        """Put the mark of the session in Claude's pane on hill-ops's Claude
+        tab, so a question shows from the Notes tab: DECIDE while it asks,
+        STAR while Claude answers, none while idle or with no session
+        (work/127). Sent only when it changes."""
+        state = self.sessions.get(self.claude[0]) if self.claude is not None else None
+        mark = DECIDE if state == "asks" else STAR if state == "answering" else ""
+        if self.client is None or mark == self.tab_mark:
+            return
+        self.tab_mark = mark
+        self.client.send("tab.mark", tab="claude", mark=mark)
+
     def overview_picked(self, params: dict) -> None:
         """A line of the Overview was picked in hill-ops's panel: select its
-        item, and the preview and Claude follow it."""
-        if (notes := self.get_screen_notes()) is not None:
-            notes.select_path(str(self.vault.root / str(params.get("id") or "")), asked="The Overview asked")
+        item, and the preview and Claude follow it; one that's your turn
+        shows its session and says why, as a click on its *due⏳* or *go*
+        does, but keeps the focus where it was (work/163): a pick only
+        selects, so a second Ret lands nowhere that starts Claude."""
+        if (notes := self.get_screen_notes()) is None:
+            return
+        id = str(params.get("id") or "")
+        if id == GO_ALL:
+            self.go("all")
+            return
+        if id in (REPLICA, DIGEST) or id.startswith((REPLICA_ROW, DIGEST_ROW)):  # replica's reports (work/126)
+            self.used("read_replica_report", "click", "Overview")  # and digest (work/131): read once picked
+            item = notes.replica_items.get(id)
+            if item is not None:  # selected first, so the group's going keeps it
+                self.overview_picked({"id": item})
+            notes.read_replica_reports("heading" if id in (REPLICA, DIGEST) else "row",
+                                       digest=id == DIGEST or id.startswith(DIGEST_ROW))
+            return
+        path = str(self.vault.root / id)
+        note = next((n for n in notes.notes if n.relpath == id), None)
+        if note is not None and notes.scan_mark(note) in ("due", "go", "decide", "veto"):
+            self.open_session(path, focus=False)
+        else:
+            notes.select_path(path, asked="The Overview asked")
+
+    def go_line_clicked(self) -> None:
+        """A click on the list's line of your goes (GoLine, work/119):
+        `:go all`, its question on the strip's line. Not the Overview: a
+        panel reached by the mouse gives its focus to the line to ask
+        Claude, where Ret asks nothing (hill-ops's focus_returned)."""
+        self.used("go_all", "click", "List")
+        self.go("all")
 
     def over_done(self, _params: dict) -> None:
         """The program hill-ops ran over the side panes has exited."""
@@ -2734,13 +5720,89 @@ class PalaceApp(App):
                 screen.rezoom()
             elif params.get("key") == ["notes", "zoom_style"]:
                 screen.rebuild()
+            elif params.get("key") == ["notes", "frontmatter"]:
+                screen.show_preview(screen.current)
         if params.get("key") == ["notes", "preview"]:
             self.send_panes()
 
     async def run_from_strip(self, params: dict) -> None:
         """A hint in hill-ops's strip was clicked: run it, if it's one of ours."""
         if (action := params.get("action")) in APP_ACTIONS:
-            await self.run_action(action)
+            await super().run_action(action)  # hill-ops logs it as `run`, so not as a use
+
+    async def run_action(self, action: Any, default_namespace: Any = None, namespaces: Any = None) -> bool:
+        """Run an action, and tell hill-ops's event log its name (`used`), in
+        the part of palace where the key was pressed. Every key bound in palace
+        comes here, and a click on a line of the list or the map, in the part
+        clicked (`clicked`); a hint, a command or the key tree doesn't
+        (run_from_strip, run_command), since hill-ops logs those itself."""
+        notes = self.get_screen_notes()
+        part = notes.help_section() if notes is not None and notes.is_mounted else "palace"
+        by, part, self.clicked = ("click", self.clicked, None) if self.clicked else ("key", part, None)
+        if self.chip_clicked:  # ChipClicks
+            by = "click"
+        if action_name(action) in CLICK_ONLY:
+            by, part = "click", "Preview"  # the next step's, the one CLICK_ONLY has, is the preview's
+        told = self._told(action_name(action), notes, part)  # before it runs, while the cursor's line is the one acted on
+        words = notes.use_words(told) if part == "List" and notes is not None and notes.is_mounted else {}
+        warned, self.warned = self.warned, False  # an action run by another keeps that one's
+        try:
+            done = await super().run_action(action, default_namespace, namespaces)
+        finally:
+            if self.warned:
+                words["outcome"] = "noop"  # palace's actions that can't act say why, as a warning
+            self.warned = warned or self.warned
+        if done:
+            self.used(told, by, part, **words)
+        return done
+
+    def notify(self, message: str, *, severity: str = "information", **kwargs: Any) -> None:  # type: ignore[override]
+        """Textual's notify; a warning or an error marks the action running,
+        if any, as one that didn't act (run_action, hill-ops work/057)."""
+        if severity in ("warning", "error"):
+            self.warned = True
+        super().notify(message, severity=severity, **kwargs)  # type: ignore[arg-type]
+
+    def _told(self, name: str, notes: Any, part: str) -> str:
+        """The name the event log gets for an action: its own, but for a
+        select on a folder of the list, which Tree's auto_expand opens or
+        closes and so is the `toggle_node` it did (work/113). A map's line
+        folds too, but picking it is what it's for."""
+        if name == "select_cursor" and part == "List" and notes is not None and notes.is_mounted:
+            tree = notes.query_one("#notes", NotesTree)
+            node = tree.get_node_at_line(tree.cursor_line)
+            if node is not None and isinstance(node.data, Folder):
+                return "toggle_node"
+        return name
+
+    def used(self, action: str, by: str, part: str, **words: Any) -> None:
+        """Tell hill-ops's event log what a key or click of palace's did: the
+        action's name, never what it acted on (hill-ops checks that too), and
+        in the list, what kind of line it was on (NotesScreen.use_words).
+        palace acting on its own (`by idle`) teaches no key."""
+        if by != "idle":
+            self._teach(action, by)
+        if self.client is not None:
+            self.client.send("used", action=action, by=by, part=part, **words)
+
+    def _teach(self, name: str, by: str) -> None:
+        """Name the key for an action taken the long way, a command or a
+        click, at its 1st, 3rd and 10th time, and never once the key was
+        taken twice for it (hints, work/146); count the key when it is
+        taken. Palace → Hints off, none."""
+        rows = hints.rows()  # the setting is read from its file, so only once there's something to count
+        if by == "key":
+            if ((row := rows.get(name)) is not None and hints.key_for(row[0], rows, key_labels()) is not None
+                    and self.pref(("hints",), True)):
+                self._hint_counts().short(row[0])
+        elif ((way := shorter_way(name, by)) is not None and self.pref(("hints",), True)
+                and self._hint_counts().long(way[1])):
+            self.notify(f"Also {way[0]}: {way[1]}")
+
+    def _hint_counts(self) -> hints.Hints:
+        if self.hints is None:
+            self.hints = hints.Hints(state_home() / HINTS)
+        return self.hints
 
     def ask(self, question: str, value: str, then: Callable[[str | None], None]) -> None:
         """Ask on hill-ops's strip, or, outside hill-ops, at the bottom of palace;
@@ -2781,22 +5843,28 @@ class PalaceApp(App):
             "select": lambda: self.select_item(arg),
             "set-status": lambda: screen.set_status(arg),
             "work": lambda: self.work(arg),
+            "go": lambda: self.go(arg, str(params.get("overview") or "")),
+            "resume": lambda: self.resume(arg),
             "sync": lambda: self.run_script("sync", "--pull"),
             "scan": lambda: self.run_script("scan"),
             "map": screen.action_toggle_map,
             "home": screen.action_map_home,
             "here": screen.action_map_here,
             "zoom": screen.action_zoom,
+            "tick": lambda: screen.action_tick(arg.strip().rstrip("/") or None),
             "calendar": screen.action_toggle_calendar,
             "preview": screen.action_toggle_preview,
+            "frontmatter": screen.action_toggle_frontmatter,
             "full": screen.action_full_preview,
             "settings": lambda: self.action_settings(arg or None),
             "restart": lambda: self.restart(everything=arg == "all"),
+            "pause": lambda: self.pause(arg),
             "shell": self.action_shell,
             "quit": self.exit,
         }
         if name in actions:
             actions[name]()
+            self._teach(f"{name} {arg}".strip(), "command")
         else:
             self.notify(f"palace has no command “{name}”; : lists them, ? explains them", severity="error")
 
@@ -2812,11 +5880,31 @@ class PalaceApp(App):
             return False
         return notes.select_path(str(note.path), asked=":select asked")
 
+    def action_desk_pick(self, n: int) -> None:
+        """A click on a desk's row in palace's own preview: select its item
+        (NotesScreen.desk_pick, work/141)."""
+        if (notes := self.get_screen_notes()) is not None:
+            self.used("desk_pick", "click", "Preview")
+            notes.desk_pick(n)
+
+    def action_job_start(self) -> None:
+        """A click on *start again* under a dead job, in the preview
+        (NotesScreen.job_start, work/122)."""
+        if (notes := self.get_screen_notes()) is not None:
+            notes.job_start()
+
+    def action_work_next(self) -> None:
+        """A click on the selected item's next step, in the preview: `:work`."""
+        self.work("")
+
     def work(self, spec: str) -> None:
         """`:work [ITEM]`: select the item, if named, show its session in
         Claude's pane, and have Claude start on it ("go", typed there) and
         take the focus; one Claude is already busy on, answering or asking
-        you something, only shows."""
+        you something, only shows. On an item waiting on your go (go_awaits)
+        it's a go, as :go's (work/123): claimed `doing` first, on either
+        machine (claim_go), and "go" typed once claimed; nothing starts
+        where the other machine gave its go first."""
         notes = self.get_screen_notes()
         if notes is None or (note := notes.command_item(spec.strip(), "work")) is None:
             return
@@ -2825,51 +5913,370 @@ class PalaceApp(App):
         if self.client is None or self.sides is None:
             self.notify(":work needs Claude's pane beside palace, inside hill-ops", severity="warning")
             return
+        if self.go_claiming == str(note.path):  # `w` twice, or two clicks, before the claim is done
+            return
+        if notes.go_awaits(note) and self.claude_mirror(str(note.path)) is None:
+            self.claim_go(note, "single", runner=False)  # _go_done starts its session (start_go)
+            return
         info = notes.note_info(note)
         key = talk_key(info)
         self.show_claude(key, str(info["cwd"]))
         self.work_in(key, WORK_TRIES)
 
-    def work_in(self, key: str, tries: int) -> None:
-        """Type WORK in `key`'s pane, once its program has said which pane it
-        runs in, trying again `tries` times."""
+    def go(self, spec: str, overview: str = "") -> None:
+        """`:go [ITEM|all]` (work/118): give the selected item its go, or
+        ITEM's, when it waits on yours (*due⏳* or *go*), whichever machine's
+        it is; `all`: every one homed on this machine, and the sessions
+        parked here on items doing (resume_items, work/121), once you say
+        yes; the goes first, then the resumes, one at a time (go_next).
+        With some projects ticked, only theirs, and the question says how
+        many it leaves in the others (work/152). `overview` is the line
+        hill-ops's Overview cursor was last moved to: while it is another
+        work item than the selected one, `:go` asks first, naming both
+        (work/164); `:go ITEM` and `:go all` name what they act on."""
+        notes = self.get_screen_notes()
+        if notes is None:
+            return
+        if spec.strip().casefold() == "all":
+            items, parked = notes.go_items(), notes.resume_items()
+            ticked = bool(notes.ticked())
+            others = len(notes.go_items(everywhere=True)) + len(notes.resume_items(everywhere=True)) \
+                - len(items) - len(parked)
+            if not items and not parked and ticked and others:
+                self.notify(f"Nothing in the ticked projects waits on your go on {this_host()}, nor is a session "
+                            f"parked there; {others} in the others (untick them all, or :go one)")
+                return
+            if not items and not parked:
+                self.notify(f"No item homed on {this_host()} waits on your go, nor is a session parked on one doing")
+                return
+            count = len(items)
+
+            def answered(value: str | None) -> None:
+                if value is not None and value.strip().casefold() not in ("", "n", "no"):
+                    self.give_go(items, "all")
+                    self.queue_resumes(parked, "resume")  # behind the goes
+
+            said = [f"give the go to {count} item{'s' * (count != 1)}"] if items else []
+            said += [f"resume {len(parked)} parked"] if parked else []
+            question = " and ".join(said) + (" in the ticked projects" if ticked else "")
+            left = f" ({others} more in the others)" if ticked and others else ""
+            self.ask(f"{question[0].upper()}{question[1:]} on {this_host()}?{left} Ret yes, Esc no", "yes", answered)
+            return
+        if (note := notes.command_item(spec.strip(), "go")) is None:
+            return
+        if not notes.go_awaits(note):
+            self.notify(f"{note.title} doesn't wait on your go (:go is for an item whose turn is yours, due or go)",
+                        severity="warning")
+            return
+        other = next((n for n in notes.notes if n.relpath == overview), None) if overview and not spec.strip() else None
+        if other is not None and other.relpath != note.relpath and WORK_ITEM.search(other.relpath):
+            def answered(value: str | None) -> None:
+                if value is not None and value.strip().casefold() not in ("", "n", "no"):
+                    self.give_go([note], "single")
+
+            self.ask(f"Give the go to {note.title}, the list's? The Overview is on {other.title}. Ret yes, Esc no",
+                     "yes", answered)
+            return
+        self.give_go([note], "single")
+
+    def give_go(self, items: list[Note], kind: str) -> None:
+        """Give each item its go (`kind` single or all). On the runner's
+        machine, the scan's `runner_host` (work/087), a `ready`
+        item waiting on your go is claimed at once with `go:` today, for the
+        runner (claim_go). Any other turns `doing` as its session starts
+        here, so it joins the queue (go_next) and is claimed only when its
+        turn to start comes, once nothing stands in the way: a claim is
+        never left on an item whose session didn't start. An item of a
+        mirror, where palace offers no session, or a go without Claude's
+        pane, is said and not given."""
+        notes = self.get_screen_notes()
+        if notes is None:
+            return
+        runs_here = this_host() == runner_host()
+        if kind == "all":  # the items a live session holds are skipped, and counted
+            held = [note for note in items if self.held_by(note) is not None]
+            if held:
+                self.notify(f"Go all skipped {len(held)} item{'s' * (len(held) != 1)} a live session holds "
+                            f"on {this_host()}: {', '.join(n.title for n in held)}", severity="warning")
+                items = [note for note in items if note not in held]
+        for note in items:
+            if runs_here and notes._awaits_go(note):
+                self.claim_go(note, kind, runner=True)
+            elif (mirror := self.claude_mirror(str(note.path))) is not None:
+                self.notify(f"{note.title} is a mirror's, worked on {mirror}: give its go there", severity="warning")
+            elif self.client is None or self.sides is None:
+                self.notify(f":go needs Claude's pane beside palace, inside hill-ops, to start {note.title}",
+                            severity="warning")
+            elif str(note.path) not in (path for path, _ in self.go_queue):
+                self.go_queue.append((str(note.path), kind))
+        self.go_next()
+
+    def resume(self, spec: str) -> None:
+        """`:resume all` (work/121): bring back the sessions a crash or
+        hill-ops's end cut off on work items (cut_items, `!`), once you say
+        yes, one at a time under Palace → Goes at once (go_next), as `:go
+        all` starts its sessions: palace never does it on its own, since a
+        crash that comes back would loop, and one at a time stops a loop at
+        the first. Each keeps its first question, CUT_OFF: check git."""
+        notes = self.get_screen_notes()
+        if notes is None:
+            return
+        if spec.strip().casefold() != "all":
+            self.notify(":resume takes all: the sessions a crash cut off; selecting one carries it on alone",
+                        severity="warning")
+            return
+        items = notes.cut_items()
+        if not items:
+            self.notify(f"No session on {this_host()} was cut off by a crash")
+            return
+        count = len(items)
+
+        def answered(value: str | None) -> None:
+            if value is not None and value.strip().casefold() not in ("", "n", "no"):
+                self.queue_resumes(items, "cut")
+
+        self.ask(f"Resume {count} session{'s' * (count != 1)} cut off on {this_host()}? Ret yes, Esc no",
+                 "yes", answered)
+
+    def queue_resumes(self, items: list[Note], kind: str) -> None:
+        """Queue the parked sessions of `items` to resume (`kind` resume for
+        `:go all`'s, cut for `:resume all`'s) behind the goes (go_next):
+        nothing to claim, their items are doing already. A mirror's, or
+        without Claude's pane, is said and left."""
+        for note in items:
+            if (mirror := self.claude_mirror(str(note.path))) is not None:
+                self.notify(f"{note.title} is a mirror's, worked on {mirror}: not resumed", severity="warning")
+            elif self.client is None or self.sides is None:
+                self.notify(f"Resuming {note.title} needs Claude's pane beside palace, inside hill-ops",
+                            severity="warning")
+            elif str(note.path) not in (path for path, _ in self.go_queue):
+                self.go_queue.append((str(note.path), kind))
+        self.go_next()
+
+    def check_resume(self, note: Note, kind: str) -> None:
+        """Before a parked session resumes, see off the screen whether its
+        item moved on at origin (go.moved_on, read only): done or rewritten
+        on the other machine, so it's said and nothing starts (_resume_checked)."""
+        path, title = str(note.path), note.title
+        self._go_wait_said(path, "checking")
+
+        def run() -> None:
+            try:
+                moved = moved_on(note.path)
+            except Exception:  # still done: or go_next would wait on it for good
+                moved = False
+            self.call_from_thread(self._resume_checked, path, title, moved)
+
+        self.run_worker(run, thread=True, group="go", exit_on_error=False)
+
+    def _resume_checked(self, path: str, title: str, moved: bool) -> None:
+        self._go_wait_said(None, None)
+        notes = self.get_screen_notes()
+        if moved:
+            self.notify(f"{title} moved on at origin (done or rewritten on the other machine): not resumed; "
+                        "./sync --pull brings it here", severity="warning")
+        elif notes is not None:
+            self.start_go(notes, path, title)
+        self.go_next()
+
+    def claim_go(self, note: Note, kind: str, runner: bool) -> None:
+        """Claim the item off the screen (go.claim): `go:` today for the
+        runner, else `doing` with `since:` today, its session started once
+        claimed; a claim on an item homed on the other machine is refused
+        where it can't be pushed. Each go given adds its row to the folder's
+        goes/<host>.jsonl, where the folder has `scan`."""
+        notes = self.get_screen_notes()
+        if notes is None:
+            return
+        if (held := self.held_by(note)) is not None:  # before claim(): a desk session is on it (desk work/206)
+            self.notify(f"{note.title}: {_held_said(held)[0].lower()}{_held_said(held)[1:]}: no go given, "
+                        "nor a second session started", severity="warning")
+            self.go_next()
+            return
+        host, today, root = this_host(), date.today(), self.vault.root
+        path, relpath, title, status = note.path, note.relpath, note.title, note.status
+        fields = {"go": today} if runner else {"status": "doing", "since": today}
+        here = notes.goes_here(note)
+        waits = lambda meta: meta.get("status") == status and not meta.get("go")
+        said = "go: today, for the runner" if runner else "doing, its session starts"
+        message = f"{relpath.split('/')[-1][:-3]}: go from {host}'s palace ({said})"
+        if not runner:
+            self._go_wait_said(str(path), "claiming")
+
+        def run() -> None:
+            try:
+                done = claim(path, fields, waits, message, homed_here=here)
+                if done.outcome in ("pushed", "local") and "scan" in scripts(root):
+                    record_go(root, relpath, kind, host)
+            except Exception as e:  # still done: or go_next would wait on it for good
+                done = Claimed("failed", str(e))
+            self.call_from_thread(self._go_done, str(path), title, runner, done)
+
+        self.run_worker(run, thread=True, group="go", exit_on_error=False)
+
+    def _go_done(self, path: str, title: str, runner: bool, done: Claimed) -> None:
+        """Say how a go's claim went, by the item's title, and start the
+        session of one claimed `doing`."""
+        if not runner:
+            self._go_wait_said(None, None)
+        if done.outcome == "taken":
+            self.notify(f"{title}: the other machine gave its go first; left alone", severity="warning")
+        elif done.outcome == "refused":
+            self.notify(f"{title} is homed on the other machine and its go can't be pushed ({done.why}): "
+                        "not given", severity="warning")
+        elif done.outcome == "failed":
+            self.notify(f"Can't give {title} its go: {done.why}", severity="error")
+            self.report("a go couldn't be written")
+        else:
+            if done.outcome == "local":
+                self.notify(f"{title}: its go is committed, not pushed ({done.why}); ./sync --pull pushes it",
+                            severity="warning")
+            if runner:
+                self.notify(f"Go: the runner takes {title} at its next pass")
+        notes = self.get_screen_notes()
+        if notes is not None:
+            notes.reload(quiet=True)
+        if not runner and done.outcome in ("pushed", "local") and notes is not None:
+            self.start_go(notes, path, title)
+        self.go_next()
+
+    def start_go(self, notes: NotesScreen, path: str, title: str) -> None:
+        """Start the session of an item a go has claimed `doing`, as `:work`
+        does, and count it among the go's sessions (go_next)."""
+        note = next((n for n in notes.notes if str(n.path) == path), None)
+        if note is None or not notes.select_path(path, asked="A go asked"):
+            self.notify(f"{title} is doing, but its session didn't start: :work starts it", severity="warning")
+            return
+        info = notes.note_info(note)
+        key = talk_key(info)
+        self.go_started[key] = [time.time(), False]
+        self.show_claude(key, str(info["cwd"]))
+        self.work_in(key, WORK_TRIES)
+
+    def go_next(self) -> None:
+        """Claim and start the next item the go's queue holds, one at a time
+        (each once the last has started answering), and at most Palace →
+        Goes at once of the go's sessions answering together; one that has
+        turned idle, asks, or ended has finished its turn, and one that
+        hasn't started within GO_START no longer counts. An item the list
+        hides when its turn comes is said and dropped, unclaimed, and so is
+        the queue when Claude's pane has gone; it lives in palace only, so
+        quitting drops it too, with nothing claimed."""
+        now = time.time()
+        for key, seen in list(self.go_started.items()):
+            state = self.sessions.get(key)
+            if state == "answering":
+                seen[1] = True
+            elif seen[1] or now - seen[0] > GO_START:
+                del self.go_started[key]
+        if not self.go_queue or self.go_claiming is not None or any(not seen[1] for seen in self.go_started.values()):
+            return
+        if len(self.go_started) >= int(self.pref(("claude", "goes_at_once"), 2)):
+            return
+        notes = self.get_screen_notes()
+        if notes is None:
+            return
+        if self.client is None or self.sides is None:
+            self.notify(f"Claude's pane has gone: {len(self.go_queue)} go(s) not given", severity="warning")
+            self.go_queue.clear()
+            return
+        while self.go_queue:
+            path, kind = self.go_queue.pop(0)
+            note = next((n for n in notes.notes if str(n.path) == path), None)
+            resumes = kind in ("resume", "cut")
+            awaits = notes.resume_awaits if kind == "resume" else notes.cut_awaits if kind == "cut" \
+                else notes.go_awaits
+            if note is None or not awaits(note):
+                self.notify(f"{note.title if note else Path(path).name} "
+                            f"{'is no longer parked: not resumed' if resumes else 'no longer waits on your go: not given'}")
+                continue
+            if note not in notes.visible_notes():
+                self.notify(f"{note.title}: the list hides it (a filter, the zoom, or List → Hide done items), "
+                            f"so {'its session isn' if resumes else 'its go isn'}'t {'resumed' if resumes else 'given'}",
+                            severity="warning")
+                continue
+            if resumes:
+                self.check_resume(note, kind)
+            else:
+                self.claim_go(note, kind, runner=False)
+            return
+
+    def open_session(self, path: str, focus: bool = True) -> None:
+        """A click on *due⏳*, *go*, *decide N❓* or *veto 15:45⌛*, or a pick of
+        its Overview line: select the item, show its session at once and
+        say why it's your turn (for a veto, the scan's why alone: nobody's
+        turn yet); with `focus`, a click's, take the focus to Claude's pane.
+        An Overview pick leaves the focus where it was (work/163), so a
+        second Ret doesn't land at the cold offer. It types nothing there,
+        not even Ret: Ret alone at a cold offer starts Claude on the item,
+        unclaimed, and the go is yours (work/114, Before), since `session:`
+        may be an unattended run's."""
+        notes = self.get_screen_notes()
+        if notes is None or not notes.select_path(path, asked="The click asked") or (note := notes.current) is None:
+            return
+        words = notes.turn_words(note)
+        if notes.scan_mark(note) == "veto":  # nobody's turn yet: yours only if you rule it (work/130)
+            self.notify(words or "Yours to veto")
+        else:
+            self.notify(f"Your turn. {words}" if words else "Your turn")
+        if self.client is None or self.sides is None:
+            return
+        info = notes.note_info(note)
+        key = talk_key(info)
+        self.show_claude(key, str(info["cwd"]))
+        if focus:
+            self.work_in(key, WORK_TRIES, go=False)
+
+    def work_in(self, key: str, tries: int, go: bool = True) -> None:
+        """Take the focus to `key`'s pane, once its program has said which
+        pane it runs in, trying again `tries` times; and, with `go`, type
+        WORK there first."""
         entry = state_of(key)
         if not (pane := entry.get("pane")):
             if tries > 0:
-                self.set_timer(WORK_WAIT, lambda: self.work_in(key, tries - 1))
+                self.set_timer(WORK_WAIT, lambda: self.work_in(key, tries - 1, go))
             else:
                 self.notify("Claude's pane didn't start", severity="warning")
                 self.report("Claude's pane didn't start")
             return
-        if entry.get("state") not in ("answering", "asks"):
+        if go and entry.get("state") not in ("answering", "asks"):
             self.tmux("send-keys", "-t", str(pane), "-l", WORK)
             self.tmux("send-keys", "-t", str(pane), "Enter")
         self.focus_role = "claude"
         self.tmux("select-pane", "-t", str(pane))
 
-    def run_script(self, name: str, *args: str) -> None:
+    def run_script(self, name: str, *args: str, then: Callable[[], None] | None = None) -> None:
         """`:sync` or `:scan`: run ~/projects' script of that name, in the
         vault, off the screen; what it says shows once it's done, and the
-        notes and the scan's marks are read again."""
+        notes and the scan's marks are read again; then `then()`, also when
+        there's no script."""
         script = self.vault.root / name
         if not os.access(script, os.X_OK):
             self.notify(f"There's no {name} script in {self.vault.root}", severity="warning")
             self.report(f"no {name} script in the folder")
+            if then is not None:
+                then()
             return
+        if name in self.scripts_running:  # then() waits for the one running
+            self.notify(f"{name} is already running")
+            if then is not None:
+                self.scripts_running[name].append(then)
+            return
+        self.scripts_running[name] = [then] if then is not None else []
         self.notify(f"Running {name}…")
 
         def run() -> None:
             try:
-                done = subprocess.run([str(script), *args], cwd=self.vault.root, capture_output=True,
-                                      text=True, timeout=SCRIPT_SECONDS)
-                said, failed = (done.stdout + done.stderr).strip(), done.returncode != 0
-            except (OSError, subprocess.SubprocessError) as e:
-                said, failed = str(e), True
-            self.call_from_thread(self._script_done, name, said, failed)
+                done = _run_stoppable([str(script), *args], self.vault.root, self.stopping)
+            except Exception as e:  # still done: or the next :sync would find it running for good
+                done = str(e), True
+            if done is not None:  # None: palace quits or restarts, and exit() said so
+                self.call_from_thread(self._script_done, name, *done)
 
-        self.run_worker(run, thread=True, group=name, exclusive=True, exit_on_error=False)
+        self.run_worker(run, thread=True, group=name, exit_on_error=False)
 
     def _script_done(self, name: str, said: str, failed: bool) -> None:
+        thens = self.scripts_running.pop(name, [])
         lines = said.splitlines()
         shown = "\n".join(lines[:SCRIPT_LINES] + (["…"] if len(lines) > SCRIPT_LINES else []))
         self.notify(shown or f"{name}: done", title=name, severity="error" if failed else "information",
@@ -2878,6 +6285,8 @@ class PalaceApp(App):
             self.report(f"{name} failed")
         if (notes := self.get_screen_notes()) is not None:
             notes.reload(quiet=True)
+        for then in thens:
+            then()
 
     def get_screen_notes(self) -> NotesScreen | None:
         return next((s for s in self.screen_stack if isinstance(s, NotesScreen)), None)

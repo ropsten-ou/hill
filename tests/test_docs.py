@@ -22,7 +22,11 @@ import hill.side
 from hill.config import PROFILE
 from hill_ops.profiles import load
 
-README = (Path(__file__).parents[1] / "README.md").read_text()
+ROOT = Path(__file__).parents[1]
+README = "\n".join(
+    path.read_text() for path in [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
+)
+"""README.md and its parts in docs/, which it links (work/107): what palace does."""
 
 # How the docs write the keys Textual names; palace's help has them without backquotes.
 KEYS = {

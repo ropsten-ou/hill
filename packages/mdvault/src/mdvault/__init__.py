@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from collections import Counter
 from urllib.parse import unquote
 from dataclasses import dataclass, field
@@ -18,7 +19,7 @@ from pathlib import Path
 import yaml
 
 __all__ = [
-    "SKIP_DIRS", "Link", "LinkGraph", "Note", "Vault",
+    "MARKDOWN", "SKIP_DIRS", "Link", "LinkGraph", "Note", "Vault",
     "markdown_links", "parse", "safe_filename", "set_fields", "wikilinks",
 ]
 
@@ -156,8 +157,10 @@ class Note:
         return self.relpath.rpartition("/")[0]
 
     def read(self) -> tuple[dict, str]:
-        """The note's frontmatter and body, read fresh from disk."""
-        return parse(self.path.read_text(errors="replace"))
+        """The note's frontmatter and body, read fresh from disk; a file
+        that isn't Markdown is all body."""
+        text = self.path.read_text(errors="replace")
+        return parse(text) if self.path.suffix in MARKDOWN else ({}, text)
 
     @property
     def body(self) -> str:
@@ -178,9 +181,15 @@ def _note_path(root: Path, note: Path, target: str, suffixes: tuple[str, ...]) -
     return path.relative_to(root).as_posix()
 
 
+MARKDOWN = (".md", ".markdown")
+"""The suffixes read for frontmatter and links. A file listed under another
+suffix (a screen capture, `.ans`) shows Markdown's marks as text, so it
+loads plain: its file name as title, no fields, links or decisions."""
+
+
 def _load(root: Path, path: Path, suffixes: tuple[str, ...] = (".md",)) -> Note:
     try:
-        text = path.read_text(errors="replace")
+        text = path.read_text(errors="replace") if path.suffix in MARKDOWN else ""
     except OSError:
         text = ""
     meta, body = parse(text)
@@ -283,6 +292,11 @@ SKIP_DIRS = frozenset(
 
 
 class Vault:
+    # A folder changed this recently (in ns) may change again within its
+    # modification time's grain (a second on HFS+, two on FAT), so it's
+    # listed again on the next walk.
+    _fresh_ns = 2_000_000_000
+
     def __init__(
         self,
         root: Path | str,
@@ -292,13 +306,63 @@ class Vault:
         self.root = Path(root).expanduser()
         self.suffixes = suffixes
         self.skip_dirs = skip_dirs
+        # Each folder's listing, by path: its inode and modification time,
+        # its folders' paths and its notes' paths, full and from the top
+        # (see _walk).
+        self._listings: dict[str, tuple[tuple[int, int] | None, list[str], list[tuple[str, str]]]] = {}
 
     def _paths(self):
-        for dirpath, dirs, files in os.walk(self.root):
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in self.skip_dirs)
-            for name in files:
-                if not name.startswith(".") and Path(name).suffix in self.suffixes:
-                    yield Path(dirpath) / name
+        """Every note's path."""
+        for path, _ in self._walk():
+            yield Path(path)
+
+    def _walk(self):
+        """Every note's path, full and from the vault's top with `/`. A
+        folder's listing is kept and read again only once the folder's
+        inode or modification time changes, as when a file in it is added,
+        removed or renamed, so walking the vault again costs a stat per
+        folder rather than a listing (work item 060)."""
+        old, new = self._listings, {}
+        now, top = time.time_ns(), len(os.path.join(self.root, ""))
+        todo = [str(self.root)]
+        while todo:
+            folder = todo.pop()
+            try:
+                st = os.stat(folder)
+            except OSError:
+                continue
+            fresh = now - st.st_mtime_ns < self._fresh_ns
+            key = None if fresh else (st.st_ino, st.st_mtime_ns)
+            listing = old.get(folder)
+            if listing is None or key is None or listing[0] != key:
+                try:
+                    listing = (key, *self._list(folder, top))
+                except OSError:
+                    continue
+            new[folder] = listing
+            todo.extend(reversed(listing[1]))
+            yield from listing[2]
+        self._listings = new
+
+    def _list(self, folder: str, top: int) -> tuple[list[str], list[tuple[str, str]]]:
+        """A folder's folders to walk into and its notes, as os.walk sees
+        them (a link to a folder isn't walked into), as paths: the notes'
+        full and from the vault's top (`top` characters in)."""
+        dirs, notes = [], []
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    is_dir = False
+                if is_dir:
+                    if entry.name not in self.skip_dirs and not entry.is_symlink():
+                        dirs.append(entry.path)
+                elif os.path.splitext(entry.name)[1] in self.suffixes:
+                    notes.append((entry.path, entry.path[top:].replace(os.sep, "/")))
+        return sorted(dirs), sorted(notes)
 
     def notes(self) -> list[Note]:
         """Every note, sorted by title. Hidden files and folders, and
@@ -310,14 +374,16 @@ class Vault:
         """What the vault looks like, without reading its notes: their paths,
         sizes and modification times, and the top-level folders. While it
         stays the same, so do `notes()` and `folders()`, so a program can
-        poll it to notice changes made by others."""
+        poll it to notice changes made by others. It reads again only the
+        folders that changed since the last walk, and stats the rest and the
+        notes."""
         found = []
-        for path in self._paths():
+        for path, relpath in self._walk():
             try:
-                st = path.stat()
+                st = os.stat(path)
             except OSError:
                 continue
-            found.append((path.relative_to(self.root).as_posix(), st.st_size, st.st_mtime_ns))
+            found.append((relpath, st.st_size, st.st_mtime_ns))
         return tuple(sorted(found)), tuple(self.folders())
 
     def folders(self) -> list[str]:

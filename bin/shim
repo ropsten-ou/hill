@@ -1,5 +1,6 @@
 #!/bin/sh
-# Runs one of this project's commands from its own .venv, after `uv sync`
+# Runs one of this project's commands from the live checkout of its last
+# commits (bin/live, work/143), else from its own .venv, after `uv sync`
 # has brought .venv in line with uv.lock, so a changed dependency can't leave
 # the command behind the way a `uv tool install` copy does. The commands in
 # ~/.local/bin link here, and the link's name says which one to run.
@@ -7,6 +8,31 @@ root=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 # A command started from another project's .venv inherits its VIRTUAL_ENV,
 # which uv would warn about.
 unset VIRTUAL_ENV
-uv sync --project "$root" --inexact --quiet ||
-    echo "$(basename "$0"): uv sync failed, running what .venv has" >&2
-exec "$root/.venv/bin/$(basename "$0")" "$@"
+# uv is looked for where its installers put it too, for a PATH without
+# ~/.local/bin or Homebrew's: non-interactive ssh, a tmux server started from
+# it, systemd.
+uv=$(command -v uv) || for uv in "$HOME/.local/bin/uv" /opt/homebrew/bin/uv; do
+    [ -x "$uv" ] && break
+done
+name=$(basename "$0")
+# Run by its own name, the command is named first: `shim palace ARGS`, as
+# a pane's command has it (restart.py pane_command, work/148), a path that
+# is the same whichever checkout palace runs.
+[ "$name" = shim ] && [ $# -gt 0 ] && { name=$1; shift; }
+# palace runs committed code (work/143): the live checkout of hill's and
+# hill-ops's last commits that bin/live makes, else the last one palace ran
+# from; PALACE_LIVE=tree runs the tree, as below. PALACE_TREE tells what
+# palace starts where the tree is, and HILL_WORK_DIR points hill-ops's strip
+# at its real work folder, not the checkout's.
+if [ "${PALACE_LIVE:-}" != tree ]; then
+    current="${XDG_DATA_HOME:-$HOME/.local/share}/hill/live/current"
+    if dir=$("$root/bin/live") || { dir=$(readlink "$current") && [ -f "$dir/ready" ]; }; then
+        export PALACE_TREE="$root"
+        [ -n "${HILL_WORK_DIR:-}" ] || export HILL_WORK_DIR="$(cd "$root/../hill-ops" && pwd)/work"
+        exec "$dir/hill/.venv/bin/$name" "$@"
+    fi
+    echo "$name: no live checkout, running hill's tree" >&2
+fi
+"$uv" sync --project "$root" --inexact --quiet ||
+    echo "$name: uv sync failed, running what .venv has" >&2
+exec "$root/.venv/bin/$name" "$@"

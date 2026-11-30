@@ -28,7 +28,7 @@ file = "${PALACE_CONFIG_HOME:-${XDG_CONFIG_HOME:-~/.config}/palace}/settings.jso
   [[groups.settings]]
   key = ["notes", "hide_done"]
   label = "Hide done items"
-  help = "Hide work items all done (violet) or dropped: at once, or once done that long, from their since: date (else their last commit). A search or w shows them."
+  help = "Hide work items all done (violet) or dropped: at once, or once done that long, from their since: date (else their last commit). The top line counts them; a click there, :status hidden or a search shows them."
   choices = ["never", "now", "day", "week", "month"]
   default = "never"
   names = [["never", "never"], ["now", "at once"], ["day", "after a day"], ["week", "after a week"], ["month", "after a month"]]
@@ -43,7 +43,7 @@ file = "${PALACE_CONFIG_HOME:-${XDG_CONFIG_HOME:-~/.config}/palace}/settings.jso
   [[groups.settings]]
   key = ["notes", "zoom_style"]
   label = "Zoom style"
-  help = "What z does: show only the last projects, or put them at the top, most recent first, above a line and the rest of the list."
+  help = "What z does: show only the projects zoomed on, or put them at the top, by name as the rest are, above a line and the rest of the list."
   choices = ["only", "top"]
   default = "only"
   names = [["only", "only them"], ["top", "at the top"]]
@@ -83,6 +83,14 @@ file = "${PALACE_CONFIG_HOME:-${XDG_CONFIG_HOME:-~/.config}/palace}/settings.jso
   default = true
   instance = true
 
+  [[groups.settings]]
+  key = ["notes", "frontmatter"]
+  label = "Frontmatter"
+  help = "Show the selected note's frontmatter (status:, since:, next: …) as written, in a pane above the note, up to 10 lines; a note without any shows none. :frontmatter flips it."
+  choices = [false, true]
+  default = false
+  instance = true
+
 [[groups]]
 id = "sync"
 name = "Sync"
@@ -117,9 +125,39 @@ file = "${PALACE_CONFIG_HOME:-${XDG_CONFIG_HOME:-~/.config}/palace}/settings.jso
   default = "textual-dark"
 
   [[groups.settings]]
+  key = ["hints"]
+  label = "Hints"
+  help = "After a command typed at : or a click where a key does the same, a line naming the key (Also z: zoom on the ticked projects), at the 1st, 3rd and 10th time for each action, and never once you have taken the key twice for it."
+  choices = [false, true]
+  default = true
+
+  [[groups.settings]]
   key = ["claude", "park_after"]
   label = "Park idle sessions after"
   help = "How long a session on a waiting item, or on a project, stays idle before palace parks it: its claude stops, its session stays, and selecting it again carries it on. Sessions on ready and running items park at once, once written back. 50 minutes is the prompt cache's hour, less a margin."
   choices = [0, 15, 30, 50, 120]
   default = 50
   names = [[0, "never"], [15, "15 minutes"], [30, "30 minutes"], [50, "50 minutes"], [120, "2 hours"]]
+
+  [[groups.settings]]
+  key = ["restart", "idle_after"]
+  label = "Restart when idle after"
+  help = "With a restart pending, how long no key or click reaches the window, and no session is at work, before palace restarts onto the new code by itself. It says so on its top line for a minute first, and any key or click keeps it until the next commit."
+  choices = [0, 5, 10, 30, 60]
+  default = 10
+  names = [[0, "never"], [5, "5 minutes"], [10, "10 minutes"], [30, "30 minutes"], [60, "1 hour"]]
+
+  [[groups.settings]]
+  key = ["claude", "goes_at_once"]
+  label = "Goes at once"
+  help = "How many of the sessions :go starts answer at once: the rest wait in order, each started when one of them finishes its turn. They start one at a time either way."
+  choices = [1, 2, 3, 4]
+  default = 2
+
+  [[groups.settings]]
+  key = ["claude", "pause_asks_after"]
+  label = "Pause asks after"
+  help = "How long :pause waits for the sessions still at work before it asks whether to stop them, and again each time you say to wait. It never stops one unasked."
+  choices = [0, 10, 30, 60, 120]
+  default = 30
+  names = [[0, "never"], [10, "10 minutes"], [30, "30 minutes"], [60, "1 hour"], [120, "2 hours"]]

@@ -132,7 +132,11 @@ class ActivityCalendar(Widget, can_focus=True):
         day = self.first_day + timedelta(weeks=week, days=weekday)
         if 0 <= week < self.shown and 0 <= weekday < 7 and day <= date.today():
             self.cursor = day
+            if (used := getattr(self.app, "used", None)) is not None:  # palace's, for hill-ops's event log
+                used("pick", "click", "Calendar")
             self.action_pick()
+        elif (used := getattr(self.app, "used", None)) is not None:  # off the days: hit nothing (hill-ops work/057)
+            used("nothing", "click", "Calendar", on="blank")
 
     def on_focus(self) -> None:
         self.refresh()

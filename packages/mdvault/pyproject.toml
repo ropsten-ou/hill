@@ -1,6 +1,6 @@
 [project]
 name = "hill-mdvault"
-version = "0.1.0"
+version = "0.1.1"
 description = "Read and change an Obsidian-style vault of Markdown notes: frontmatter, [[wikilinks]], backlinks, activity"
 requires-python = ">=3.11"
 dependencies = ["pyyaml>=6"]

@@ -88,6 +88,7 @@ def session(tmp_path):
         MICRO_CONFIG_HOME=str(tmp_path / "micro"), HILL_CONFIG_HOME=str(tmp_path / "hill"),
         HILL_STATE_HOME=str(tmp_path / "state"), HILL_RUNTIME_DIR=str(run_dir), HILL_TMUX_NAME=name,
         HILL_CLAUDE_AGENT="no-claude-in-tests", PALACE_CLAUDE_AGENT="no-claude-in-tests",
+        HILL_PROJECTS_DIR=str(tmp_path / "projects"),  # nor ~/projects, where hill-ops's strip files work items
     )
 
     def tmux(*args):
@@ -115,6 +116,11 @@ def test_palace_starts_in_hill_with_its_preview_and_claude_beside_it_and_the_str
         return tmux("capture-pane", "-p", "-t", pane)
 
     app, strip = until(lambda: panes(2), "palace and the strip")
+    # The panel opens at start, palace keeping the focus; Esc closes it.
+    until(lambda: panes()[strip][3] > 1 and panes()[app][4] == 1 and "close" in screen(strip),
+          "the panel open at start, palace focused")
+    tmux("send-keys", "-t", strip, "Escape")
+    until(lambda: panes()[strip][3] == 1 and panes()[app][4] == 1, "the strip back to its row")
     until(lambda: "shell" in screen(strip) and "quit" in screen(strip), "palace's keys on the strip")
     until(lambda: "garden" in screen(app), "the notes")
     assert "settings" not in screen(app)  # left the panes' key lines for the strip
@@ -197,7 +203,11 @@ def test_palace_starts_in_hill_with_its_preview_and_claude_beside_it_and_the_str
         time.sleep(0.5)
         return not micro_open()
 
-    until(quit_micro, "micro closed")
+    try:
+        until(quit_micro, "micro closed")
+    except AssertionError as timeout:  # work/111: say what was still there, the next time it times out
+        matched = subprocess.run(["pgrep", "-af", f"micro .*{note}"], capture_output=True, text=True).stdout
+        raise AssertionError(f"{timeout}\nmatching micro .*{note}:\n{matched}\nmicro's pane:\n{screen(micro)}") from None
     until(lambda: set(panes(3) or ()) == {app, claude, strip} and "Ideas" in screen(app), "Claude back, palace on the new note")
 
     tmux("send-keys", "-t", app, "q")
@@ -210,13 +220,35 @@ def test_palace_starts_in_hill_with_its_preview_and_claude_beside_it_and_the_str
     # hill-ops's event log: what palace did through the strip, without the search or the title.
     (log,) = (tmp_path / "state" / "events").glob("*.jsonl")
     events = [json.loads(line) for line in log.read_text().splitlines()]
+    trace = [e for e in events if e["event"].startswith("focus")]  # the focus's own trace (work/125)
+    assert trace and all(e["app"] is None and isinstance(e["ms"], int) for e in trace)
+    events = [e for e in events if e not in trace]
     # The strip may be stopped before it hears palace leave, and Claude's
     # failing to start for the panel's tip comes when it comes. Claude's
-    # pane comes in a second panes, once the note has stayed selected.
-    assert [e["event"] for e in events if e["event"] not in ("bye", "problem")] == [
+    # pane comes in a second panes, once the note has stayed selected. The
+    # panel opened at start comes at the hello, and its close when it comes.
+    # palace's own keys, by name and the part they were pressed in, each a
+    # line of its own here, as none repeats. Back from the preview, palace's
+    # focus is where Tab left it, the calendar, until the search shows the list.
+    used = [(e["action"], e["by"], e["part"], e["times"]) for e in events if e["event"] == "used"]
+    assert used == [
+        ("focus_next", "key", "List", 1), ("focus_next", "key", "Calendar", 1), ("settings", "key", "Preview", 1),
+        ("command", "key", "Calendar", 1), ("clear_filter", "key", "List", 1), ("new_note", "key", "List", 1),
+        ("quit", "key", "List", 1),
+    ]
+    # The settings in force, hill-ops's as its strip starts and palace's at hello (hill-ops work/057).
+    settings = [e for e in events if e["event"] == "settings"]
+    assert [e["app"] for e in settings] == ["hill", "palace"]
+    assert any(key.endswith("notes.calendar") for key in settings[1]["values"])
+    named = [e["event"] for e in events if e["event"] not in ("bye", "problem", "used", "settings")]
+    assert named[:3] == ["start", "hello", "settings.open"]
+    assert next(e for e in events if e["event"] == "settings.open").get("at_start") is True
+    del named[2]
+    named.remove("close")
+    assert named == [
         "start", "hello", "panes", "panes", "settings.open", "settings.changed", "panes", "resize", "close",
         "command.open", "command", "close", "ask", "answer", "close", "over", "over.done", "end",
     ]
     assert events[0]["command"] == "palace"
-    assert {e["app"] for e in events if e["event"] not in ("start", "end")} == {"palace"}
+    assert {e["app"] for e in events if e["event"] not in ("start", "end", "settings")} == {"palace"}
     assert "cb" not in log.read_text() and "Ideas" not in log.read_text()

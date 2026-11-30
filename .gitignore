@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# The usability audit's rendered screens; its reports and findings are notes
+audits/*/screens/

@@ -1,3 +1,4 @@
+import os
 from datetime import date, datetime
 
 import pytest
@@ -184,6 +185,43 @@ def test_stamp_changes_with_notes_and_folders(tmp_path):
         stamp = vault.stamp()
 
 
+def test_stamp_follows_folders_it_has_listed_before(tmp_path, monkeypatch):
+    vault = Vault(tmp_path)
+    vault._fresh_ns = 0  # folders made just now are kept too
+
+    def age():
+        # A folder's modification time comes from a clock that may tick
+        # only every few milliseconds (ext4's), so a change made in the same
+        # tick as the last stamp wouldn't move it: set it in the past first.
+        for folder in [tmp_path, *tmp_path.rglob("*")]:
+            if folder.is_dir() and not folder.is_symlink():
+                os.utime(folder, ns=(10**18, 10**18))
+
+    listed = []
+    real_list = vault._list
+    monkeypatch.setattr(vault, "_list", lambda folder, top: listed.append(folder) or real_list(folder, top))
+    deep = tmp_path / "project" / "work"
+    item = write(deep / "001-x.md", "one")
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "project" / "linked").symlink_to(tmp_path / "elsewhere")
+    stamp = vault.stamp()
+    listed.clear()
+    assert vault.stamp() == stamp and listed == []  # nothing changed: stats only
+    saved = deep / ".001-x.md.tmp"
+    for change in (lambda: write(deep / "002-y.md", "new"),
+                   lambda: item.write_text("edited in place"),
+                   lambda: (saved.write_text("saved over"), saved.replace(item)),  # as editors save
+                   lambda: (deep / "002-y.md").rename(deep / "002-z.md"),
+                   lambda: (tmp_path / "project").rename(tmp_path / "renamed"),
+                   lambda: write(tmp_path / "elsewhere" / "far.md", "far")):
+        age()
+        stamp = vault.stamp()
+        change()
+        assert vault.stamp() != stamp
+    assert sorted(n.relpath for n in vault.notes()) == [
+        "elsewhere/far.md", "renamed/work/001-x.md", "renamed/work/002-z.md"]
+
+
 def test_update_sets_frontmatter_fields_and_keeps_the_rest(tmp_path):
     (tmp_path / "item.md").write_text("---\nstatus: open  # pink\nsince: 2026-10-01\ncreated: 2026-10-01\n---\n# Item\n")
     (tmp_path / "plain.md").write_text("# Plain\n")
@@ -197,3 +235,20 @@ def test_update_sets_frontmatter_fields_and_keeps_the_rest(tmp_path):
     plain = next(n for n in vault.notes() if n.relpath == "plain.md")
     assert vault.update(plain, {"status": "open"}).path.read_text() == "---\nstatus: open\n---\n# Plain\n"
     assert not list(tmp_path.glob(".*"))
+
+
+def test_a_file_of_another_suffix_loads_plain_its_text_never_fields_or_links(tmp_path):
+    """A screen capture (hill-ops work/053) shows palace, frontmatter and
+    links included: listed with its file name as title, it has no fields,
+    links or decisions, and a note links to it by path."""
+    shown = "---\ntitle: Shown\nstatus: doing\ntags: [x]\npinned: true\n---\n[[Elsewhere]] [b](b.md)\n## Before\n- [ ] Decide: x\n"
+    write(tmp_path / "work" / "053" / "look-start.ans", shown)
+    write(tmp_path / "work" / "053-x.md", "[the look](053/look-start.ans)\n")
+    write(tmp_path / "b.md", "B\n")
+    vault = Vault(tmp_path, suffixes=(".md", ".ans"))
+    notes = {note.relpath: note for note in vault.notes()}
+    look = notes["work/053/look-start.ans"]
+    assert (look.title, look.tags, look.refs, look.status, look.pinned, look.decisions) == ("look-start", [], [], "", False, 0)
+    assert look.body == shown
+    assert notes["work/053-x.md"].refs == [("path", "work/053/look-start.ans")]
+    assert vault.graph(list(notes.values())).links_to(look) == [notes["work/053-x.md"]]
