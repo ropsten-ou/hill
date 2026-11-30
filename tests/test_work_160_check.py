@@ -6,7 +6,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 CHECK = Path(__file__).parents[1] / "work" / "160" / "check"
+# The public repo has no work/ (hill-ops's export drops it), so none of this runs there.
+pytestmark = pytest.mark.skipif(not CHECK.exists(), reason="no work/ in the exported tree")
 ITEM = "work/086-usability-audit-judging.md"
 OPEN = "- [ ] Decide: accept 2026-11-27-01?\n"
 TICKED = "- [x] Decided 2026-11-28: accept 2026-11-27-01 (Pierre: \"yes\"; recommended: accept)\n"

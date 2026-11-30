@@ -83,7 +83,7 @@ requires-dist = [{ name = "pyyaml", specifier = ">=6" }]
 
 [[package]]
 name = "hill-ops"
-version = "0.1.1"
+version = "0.1.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "acp-client" },
@@ -92,9 +92,9 @@ dependencies = [
     { name = "settings-panel" },
     { name = "textual" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/85/18/70c83ecdef06ca9fe51cc370dba9998ec959c50a3396992f474679b53d05/hill_ops-0.1.1.tar.gz", hash = "sha256:c0abb50eb1545ae433c47bc378e1e5ff7bbeefb39fa0c9dda495aea2a58d0d61", size = 65451, upload-time = "2026-10-09T08:10:41.48Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/66/58/2956e237abe21a8a4392cbddca413bb4ca63e1ce820ecef8959020f62523/hill_ops-0.1.4.tar.gz", hash = "sha256:f880dfd6751c0ac181a2befb6361b6396a3103128e8b13a25495d4c21004cdb4", size = 93249, upload-time = "2026-11-30T05:21:45.485Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/49/34/3610d7030265ea25cb1cbe1e3b7c4304f4fcc128582ea8d950cbfa03b9fd/hill_ops-0.1.1-py3-none-any.whl", hash = "sha256:172666e248f67b488a24a8e23c0ad0fe04bf2027a6c5dd71a64794e407c03b90", size = 75680, upload-time = "2026-10-09T08:10:38.994Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/f0/6390d7e782f3b1a38d7e0a9558808e83d488a8a4c0daf3c3ca10b418fdfe/hill_ops-0.1.4-py3-none-any.whl", hash = "sha256:e0f0522647d24b25122671085214ff05ffe7f02987c46f3d9694a0d7e20e2aec", size = 102812, upload-time = "2026-11-30T05:21:41.266Z" },
 ]
 
 [[package]]
@@ -108,14 +108,14 @@ wheels = [
 
 [[package]]
 name = "keyline"
-version = "0.1.0"
+version = "0.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "textual" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5c/06/36a2512003b7b83f4ac46683505222f8f2e4eef6cd4561807a28cd2ade59/keyline-0.1.0.tar.gz", hash = "sha256:cf851e0a5ecf379a61db4790ab3039b1032ef5a0df4d1c094a78a61712c2230f", size = 1962, upload-time = "2026-10-09T08:02:47.229Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/45/39/b7939188a41d39a6596ae9559b305ea426bb3fc57068fb823bf937454aea/keyline-0.1.1.tar.gz", hash = "sha256:2d08b276ebd564e4ee2eb1ade400d2873aa26bf606b4ba04b1fb039be4a10753", size = 2362, upload-time = "2026-11-30T05:21:46.507Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/62/79/247c48a251c3b0fed88408bf360eb69638c3c9a3372160299dfccab2c776/keyline-0.1.0-py3-none-any.whl", hash = "sha256:be89e514d5ed73af64eec2ff8bd0a7670cdb34055f5f1e2d19db3a97d6845eaf", size = 2729, upload-time = "2026-10-09T08:00:37.496Z" },
+    { url = "https://files.pythonhosted.org/packages/19/51/63ae0f31e5405eced9c866bfa7805d86eb5301b6081ac853b2b74c2de1cc/keyline-0.1.1-py3-none-any.whl", hash = "sha256:6464d59d5c2bb2b1aa3db4757c47eeed8b37c4dfb9cebe1a87d3e2a0ee360867", size = 2882, upload-time = "2026-11-30T05:21:42.435Z" },
 ]
 
 [[package]]
@@ -287,16 +287,16 @@ wheels = [
 
 [[package]]
 name = "settings-panel"
-version = "0.1.0"
+version = "0.1.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "keyline" },
     { name = "textual" },
     { name = "tomlkit" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/81/a5/b6c5257b567b943f4aa41a8f298b2aae96b78453abb9ae5c1f22cbca8860/settings_panel-0.1.0.tar.gz", hash = "sha256:90bcb6f885678685ec6d5d6b18e9a1d96291f4c0107f5e9264a775a72c0c4ed9", size = 8945, upload-time = "2026-10-09T08:02:48.078Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/16/fc/93afa7ff07f6093bdd4d485ba95434ff8437cd364cc1b1a85b03ad8ef114/settings_panel-0.1.2.tar.gz", hash = "sha256:e09a4c655f53e58484da0dd745b401e2fb55303c017b8f13c7b206d4f864d860", size = 13446, upload-time = "2026-11-30T05:21:47.24Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/43/12/447857aec3b798a0b73c7c8fade39d33be398476b2fda6f3c739a53fd427/settings_panel-0.1.0-py3-none-any.whl", hash = "sha256:5bc3244f6f5df11a7fcd35bc56bfab52ea0fda5aa359312a4f5a1d2ec6aab013", size = 10491, upload-time = "2026-10-09T08:02:42.957Z" },
+    { url = "https://files.pythonhosted.org/packages/e0/14/79206fc28eea39258821207cba0f2d8fa9ab2c3d51e5731d69d56582ec81/settings_panel-0.1.2-py3-none-any.whl", hash = "sha256:7c14efb0afddc948ce4f713ce5c973f865359e9f169509fb74fe6776d804a5d3", size = 14686, upload-time = "2026-11-30T05:21:43.659Z" },
 ]
 
 [[package]]

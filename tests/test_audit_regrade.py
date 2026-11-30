@@ -100,6 +100,8 @@ def test_a_blank_line_is_skipped_and_a_broken_one_kept_with_an_error():
 
 
 @pytest.mark.skipif(shutil.which("jq") is None, reason="no jq to compare with")
+# The public repo has no work/ or audits/, nor these commits (hill-ops's export).
+@pytest.mark.skipif(not JQ.exists(), reason="no work/ in the exported tree")
 @pytest.mark.parametrize("ledger_at", ["805786d", "1f7e5ab"])
 def test_it_prints_byte_for_byte_what_the_jq_program_did(tmp_path, ledger_at):
     """On a real night: the ledger as two commits left it, re-graded from

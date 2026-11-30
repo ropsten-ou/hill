@@ -6,7 +6,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 CHECK = Path(__file__).parents[1] / "work" / "156" / "check"
+# The public repo has no work/ (hill-ops's export drops it), so none of this runs there.
+pytestmark = pytest.mark.skipif(not CHECK.exists(), reason="no work/ in the exported tree")
 SIGNALS = {"question cancelled after palace List go_all": 3, "reversed List scroll_down>scroll_up": 9, "tip offered": 2}
 
 
