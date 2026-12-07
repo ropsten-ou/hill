@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from mdvault import parse
-from hill.go import claim, moved_on, record_go, record_read, record_status
+from hill.go import claim, moved_on, record_go, record_read, record_status, rule, rule_line, timed_decides
 
 READY = "---\nstatus: ready\nsince: 2026-11-01\nnext: the step\n---\n# An item\n"
 
@@ -372,3 +372,86 @@ def test_a_claim_with_no_session_stamp_goes_as_before(repos, tmp_path, monkeypat
     code_commit(server)
     assert claim(item(server), {"go": date(2026, 11, 11)}, waits, "go").outcome == "pushed"
     assert git(origin, "log", "-1", "--format=%B", "main").strip() == "go"
+
+
+# -- ruling a timed Decide by click (work/179) --
+
+TIMED = "- [ ] Decide: (auto-pick at 2026-12-02T03:09Z: keep it) Keep the old path?"
+RULED = '- [x] Decided 2026-12-01: keep it (Pierre: "by click in palace"; recommended: keep it) Keep the old path?'
+
+
+def with_before(*lines, notes="- a note.", goal="x"):
+    return (READY + f"\n## Goal\n{goal}\n\n## Before\n" + "".join(line + "\n" for line in lines)
+            + f"\n## Notes\n{notes}\n\n## Done when\n- y\n")
+
+
+@pytest.mark.parametrize("text, want", [
+    (with_before(TIMED), [("2026-12-02T03:09Z", "keep it", "Keep the old path?")]),
+    (with_before(TIMED.replace("03:09Z", "03:09:30Z")), [("2026-12-02T03:09:30Z", "keep it", "Keep the old path?")]),
+    (with_before("- [ ] Decide: (auto-pick at 2026-12-02T03:09Z: a (b) c) Which?"),
+     [("2026-12-02T03:09Z", "a (b", "c) Which?")]),  # scan's TIMED_RE, word for word: the option ends at `) `
+    # mention-only: none of these is an open timed Decide in Before
+    (with_before(goal=TIMED), []),
+    (with_before(notes=TIMED), []),
+    (with_before(f"- the form is `{TIMED}`"), []),
+    (with_before("```", TIMED, "```"), []),
+    (with_before("  " + TIMED), []),
+    (with_before(RULED), []),
+    (with_before(TIMED.replace("- [ ]", "- [x]")), []),
+    (with_before("- [ ] Decide: keep the old path?"), []),  # untimed
+    (with_before("- [ ] Decide: (auto-pick at 2026-12-02: keep it) Keep?"), []),  # a bare day is no deadline
+    (with_before("- [ ] Decide: (held: not yet) Keep?"), []),
+    (READY + TIMED + "\n", []),  # no Before
+])
+def test_timed_decides_are_read_from_before_alone(text, want):
+    assert timed_decides(text) == want
+
+
+def test_a_ruling_ticks_the_line_as_the_runner_does_but_as_yours():
+    text = with_before("- [ ] Decide: an untimed one?", TIMED, "  its question goes on here.", notes=f"`{TIMED}`")
+    ruled = rule_line(text, "2026-12-02T03:09Z", "keep it", date(2026, 12, 1))
+    assert ruled == text.replace(TIMED + "\n", RULED + "\n", 1)
+    assert f"`{TIMED}`" in ruled  # the mention in Notes stays
+    assert rule_line(ruled, "2026-12-02T03:09Z", "keep it", date(2026, 12, 1)) == ruled  # ruled already: nothing
+    assert rule_line(text, "2026-12-02T03:09Z", "drop it", date(2026, 12, 1)) == text  # another option: nothing
+
+
+def ruled_repos(repos):
+    mac, server, origin = repos
+    item(mac).write_text(with_before(TIMED))
+    git(mac, "commit", "-q", "-am", "a timed Decide")
+    git(mac, "push", "-q")
+    git(server, "pull", "-q")
+    return mac, server, origin
+
+
+def test_a_ruling_is_written_committed_and_pushed_alone(repos):
+    mac, server, origin = ruled_repos(repos)
+    done = rule(item(server), "2026-12-02T03:09Z", "keep it", date(2026, 12, 1), "ruled", homed_here=True)
+    assert done.outcome == "pushed"
+    shown = git(origin, "show", "main:work/001-a.md")
+    assert RULED in shown and TIMED not in shown
+    assert parse(shown)[0]["status"] == "ready"  # status and since: as they were, as the runner's tick leaves them
+    assert git(origin, "show", "--name-only", "--format=", "main").split() == ["work/001-a.md"]
+
+
+def test_a_ruling_the_runner_ticked_first_is_left_alone(repos):
+    """The runner on the other machine ticked it at its instant, or a ruling there came
+    first: origin's copy no longer holds the open line."""
+    mac, server, origin = ruled_repos(repos)
+    item(mac).write_text(with_before("- [x] Auto-picked 2026-12-02T03:09Z: keep it (no answer in 12 h). Keep?"))
+    git(mac, "commit", "-q", "-am", "auto-picked")
+    git(mac, "push", "-q")
+    done = rule(item(server), "2026-12-02T03:09Z", "keep it", date(2026, 12, 1), "ruled", homed_here=True)
+    assert done.outcome == "taken"
+    assert TIMED in item(server).read_text()
+
+
+def test_a_ruling_with_code_commits_waiting_is_pushed_alone(repos):
+    mac, server, origin = ruled_repos(repos)
+    code_commit(server)
+    done = rule(item(server), "2026-12-02T03:09Z", "keep it", date(2026, 12, 1), "ruled", homed_here=True)
+    assert done.outcome == "pushed"
+    assert RULED in git(origin, "show", "main:work/001-a.md")
+    assert "code.py" not in git(origin, "ls-tree", "--name-only", "main")
+    assert RULED in item(server).read_text()

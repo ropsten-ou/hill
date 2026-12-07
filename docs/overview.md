@@ -6,6 +6,19 @@ it, `── replica ──────`: *sessions*, *sync*, *replica*, *replica
 top) and *later*, top to bottom, each only when it has a line (work
 item 131).
 
+The selected line's help, what the line is, what it waits on and its
+item's `next:`, shows whole at the top of Claude's side when that is
+beside the lines, and in three rows under them when it isn't
+(hill-ops's panel, work/182). It comes in parts, and beside Claude each
+starts a row of its own: for an item, how it stands, each sentence of
+what it waits on, then *Next:* with its `next:`; for a heading or one of
+replica's rows, what it is, then what picking it does, then the rest.
+Bold marks what to read first: an item's standing and *Next:*, what
+picking a heading does, a replica row's item. The long
+part is last, so a cut falls there; a reset's row keeps what to do
+first. Under the lines the parts run on
+(work/185).
+
 Inside hill-ops, palace sends hill-ops an Overview of the work items that want
 something, then those in progress, the first tab of hill-ops's panel, where the panel opens unless
 it's opened on a group of settings (`,`): one line per item, with its
@@ -67,6 +80,9 @@ its colon. `~/.claude`'s repos have no folder in the list, and a late
 sync marks nothing there: those show in the Overview only. Fixing it is
 yours; the timer's next run, or `:sync`, clears the line and the mark.
 
+A repo stuck an hour or more also gets a chip in palace's top line, which
+a click can merge and push: [stuck.md](stuck.md) (work/169).
+
 The same file lists the projects this machine keeps as mirrors, each
 with the machine it's worked on (`"mirrors"`), and Claude's pane offers
 no session on their notes. Without the file, or from a sync too old to
@@ -79,74 +95,10 @@ folder. A folder without them gets nothing of theirs: no ⏳, ⌛, 🤍 or ⚠, 
 Overview lines from them, and no `:scan` or `:sync` in the command line,
 the key tree or the help. palace offers what a folder has when it starts.
 
-## replica's reports
+## replica's reports and digest
 
-Right after the sync's lines come replica's wake reports you haven't
-read, where the folder has `scan`, whichever projects are zoomed: a
-report is about the whole folder. palace reads them from
-`~/.local/state/replica/reports.jsonl`, or on another machine from the copy
-sync makes, `reports-<machine>.jsonl`, as it reads the scan's file. A heading
-sums them up, *◆ replica 20:57: 2 your turn · 1 Decide · 1 done · 1 🤍 ·
-3 unread*, with the newest report's time. Under it, a line for each
-item that became your turn, with its why (*⏳ hill 126 reports.jsonl
-24/1*), each dead job (🤍), item done (✓), stuck repo (⚠) and new
-Decide (❓, its line cut short, the whole of it in the line's help),
-across the unread reports, the newest first; an item named twice shows
-its newest why. What a report says you just did (items left, Decides
-answered) doesn't show, and nor does a stuck repo the sync's own lines
-show already. At most 8 lines; the heading's help counts the rest.
-
-Picking the heading marks every unread report read, and the group goes;
-so does picking one of its lines, which also selects its item as any
-pick does. The cursor alone marks nothing: palace never hears that the
-panel is open, only what you pick. Each report read adds a row to the
-folder's `goes/<host>.jsonl`, `{at, kind: "report-read", report, how}`,
-`how` `heading` or `row`, and `rows`, that report's lines the group had
-on screen (work item 137): `<kind>:<path>`, a Decide's
-`decides:<path>:<line>`, and `[]` for a report merged out of the 8. It
-never has an `item`, so nothing reads it as a go; each pick also tells
-hill-ops's event log `read_replica_report`. The
-last report read is kept per machine, in palace's `replica.json`. On
-the first run, with none kept, every report so far counts as read, so
-the backlog never shows.
-
-## replica's digest
-
-Under the reports, in a group of its own, comes replica's newest digest,
-while you haven't read it: the standing view replica rewrites when its
-set of lines changes, of what could close, what's stalled and what's
-yours (work item 131). A heading sums it up, *◇ digest 10:06: close 11 ·
-stalled 12 · diminishing 11 · pierre 36 · handoff 7*; its help names the
-commonest loop-contract shapes the handoff items lack. Under it, a line
-per item: could close (◎, a live check by hand before one to read),
-stalled (⏸), diminishing (↘), your turn (⏳), each with replica's why,
-and, when the digest carries a `next` field, the first item per project
-(→), counted at the heading's end (*· next 12*). The handoff items are
-counted, not listed: each is in another list already. At most 3 lines
-from each list, so every list reaches the screen (work item 139), and a
-list shorter than that leaves the rest unused; then at most 8 → lines
-in a share of their own, so a long digest never hides them (work item
-136); the heading's help counts the rest. Only the newest digest shows, since each re-lists the whole set.
-
-First under the heading come the digest's limit resets, from its
-`reset` field (work item 158, replica 036), each a line of its own: ⚡
-*PRESS the fable reset now* while a planned Fable press is due, and the
-heading then starts *PRESS ·*; ↻ the planned press and its pace while it
-is ahead; ↻ a held reset under 21 days from its expiry, *unused, it is
-lost*. A line's help has replica's words whole, how to press or plan it
-too. They show while the digest is unread, as the rest of its group
-(decided 2026-11-27): the status line and the SessionStart brief hold
-PRESS until it's pressed. A reset line has no item, so picking it marks
-the digest read and selects nothing, and the `report-read` row never
-names it.
-
-Picking the heading or a line marks the digest read, as for the reports
-(a `report-read` row, `heading` or `row`, whose `rows` are the line ids
-drawn and `next:<project>` for each → line, and `read_replica_report`),
-and a line selects its item. Reading the digest leaves the reports
-unread and the other way round: `replica.json` keeps the last digest
-read as `digest`, beside `read`, which stands for both until a digest
-is read.
+replica's wake reports and its digest each have a group of their own,
+under the sync's: [docs/replica.md](replica.md).
 
 ## Your go
 
@@ -195,6 +147,10 @@ you give it:
   machine), is said and not given, and so is one the list hides when its
   turn comes (a filter, the zoom). The queue is palace's alone: quitting
   drops it, with nothing claimed.
+
+A go can also be asked from outside the screen, by a file palace reads or
+`palace go ITEM`, and palace gives it as `:go ITEM` does, asking nothing,
+and answers how it went: [goes-asked.md](goes-asked.md) (work/186).
 
 Either is a claim written into the item, so the other machine's palace
 doesn't give it a go too. palace fetches the item's repo first, and

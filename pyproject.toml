@@ -1,6 +1,6 @@
 [project]
 name = "hill"
-version = "0.2.1"
+version = "0.2.2"
 description = "A notes screen for a Markdown vault, with micro for editing, run above the strip of hill-ops for its settings"
 authors = [
     { name = "Pierre Baume" }

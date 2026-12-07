@@ -2,7 +2,8 @@
 // --plugin-dir): the work item above the prompt, a guard on git add -A /
 // commit -a, /select with the select tool in place of $PALACE_SELECT, a
 // click on the band's status that sets it (work item 159), and one on its
-// open decisions that selects the item in palace's list (work item 166).
+// open decisions that selects the item in palace's list (work item 166); the
+// status's glyph is palace's (work item 162).
 // palace's Python side stays authoritative: a broken mod loses only these
 // extras, so no hook here refuses what it failed to judge (no .catch): a
 // module that fails to load hooks nothing, a hook that throws is skipped,
@@ -13,7 +14,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import { sweeps } from './guard'
-import { commandFileOf, hasChanges, isAhead, parseItem, repoOf, setStatusLine, STATUSES } from './parse'
+import { commandFileOf, GLYPHS, hasChanges, isAhead, parseItem, repoOf, setStatusLine, STATUSES } from './parse'
 
 const item = atom({ plugin: 'hill', key: 'item' } as const, null)
 // A desk session's project (a key that's a folder, not an item).
@@ -37,9 +38,16 @@ const COLOURS: Record<string, string> = {
 }
 
 // What a press on the next step submits: palace's :work types the same (claude.py's WORK).
+// A press passes `consent`, the words on the button, so Claude Code reads the
+// turn as the person's (origin.isByPerson), as it is: CC 2.1.333 vouches it by
+// the press itself and takes a string of at most 4096 characters (work item 178).
 const WORK = 'go'
 // What a press on the push button submits: the wording audit/tally.py's PROMPTS counts as push.
 const PUSH = 'commit and push'
+// What a press on the what's next button submits, with its words as consent:
+// the prompt typed most with no button, on a desk or an item, after a turn;
+// audit/tally.py's PROMPTS counts it `what's next by button` (work item 184).
+const NEXT_ASK = "what's next"
 // What a press on the wrap button runs, as if typed: $.prompt.submit refuses a
 // text starting with /, $.command.run runs it, a user-only skill too (work item 095).
 const WRAP = 'wrap'
@@ -179,10 +187,20 @@ export const register: Register = on => {
     const isPicking = await read($, picking)
     if (e.props.hasSurvey || (shown === null && project === null)) return next(e)
     const { Box, Button, Text } = $.ui.resolve(e)
+    // While Claude is idle, a press says NEXT_ASK as if typed, with its
+    // words as consent, as commit and push does (work item 184).
+    const nextAsk = (
+      <Button key="whats-next" plain onPress={() => void $.prompt.submit({ text: NEXT_ASK, consent: NEXT_ASK })}>
+        <Text backgroundColor="subtle"> {NEXT_ASK} </Text>
+      </Button>
+    )
+    // A desk session: the project on a line, then, while Claude is idle, the
+    // what's next chip under it, its only button.
     if (shown === null) {
       return (
-        <Box>
+        <Box flexDirection="column">
           <Text dimColor>✦ {project} · desk session, on no work item</Text>
+          {!e.props.isWorking ? <Box paddingLeft={2}>{nextAsk}</Box> : null}
         </Box>
       )
     }
@@ -195,7 +213,9 @@ export const register: Register = on => {
     const step = <Text dimColor wrap="truncate-end">next: {shown.next}</Text>
     // The status is a button while Claude is idle, in a session palace started.
     const canPick = commandFile !== '' && !e.props.isWorking
-    const dot = <Text color={COLOURS[shown.status] ?? 'gray'}>● {shown.status}</Text>
+    // The status's glyph, palace's, in its colour; the dot for doing, which
+    // palace marks with none, or a status it doesn't know (work item 162).
+    const dot = <Text color={COLOURS[shown.status] ?? 'gray'}>{GLYPHS[shown.status] ?? '●'} {shown.status}</Text>
     const asks = <Text color={COLOURS.waiting}> ❓{shown.decisions}</Text>
     const button = (
       <Text wrap="truncate-end">
@@ -242,7 +262,7 @@ export const register: Register = on => {
         {shown.next ? (
           <Box paddingLeft={2}>
             {e.props.isWorking ? step : (
-              <Button key="next" plain onPress={() => void $.prompt.submit({ text: WORK })}>
+              <Button key="next" plain onPress={() => void $.prompt.submit({ text: WORK, consent: `next: ${shown.next}` })}>
                 {button}
               </Button>
             )}
@@ -251,14 +271,15 @@ export const register: Register = on => {
         {/* While Claude is idle and the item's repo has something to commit, a
             press says PUSH: the prompt typed most after go (work item 090).
             Beside it, or alone with only commits to push, a press runs /wrap,
-            which ends an item (work item 095). Last, whenever Claude is idle,
-            a press runs /clear: after a wrap there's nothing to commit, and
-            that's when a /clear most likely comes (work item 167). */}
+            which ends an item (work item 095). Then, whenever Claude is idle,
+            a press says NEXT_ASK (work item 184), and last a press runs
+            /clear: after a wrap there's nothing to commit, and that's when a
+            /clear most likely comes (work item 167). */}
         {!e.props.isWorking ? (
           <Box paddingLeft={2}>
             {toCommit || toPush ? <Text dimColor>{toCommit ? 'to commit: ' : 'to push: '}</Text> : null}
             {toCommit ? (
-              <Button key="push" plain onPress={() => void $.prompt.submit({ text: PUSH })}>
+              <Button key="push" plain onPress={() => void $.prompt.submit({ text: PUSH, consent: PUSH })}>
                 <Text backgroundColor="subtle"> {PUSH} </Text>
               </Button>
             ) : null}
@@ -269,6 +290,8 @@ export const register: Register = on => {
               </Button>
             ) : null}
             {toCommit || toPush ? <Text> </Text> : null}
+            {nextAsk}
+            <Text> </Text>
             <Button key="clear" plain onPress={() => void runCommand($, CLEAR)}>
               <Text backgroundColor="subtle"> {CLEAR} </Text>
             </Button>

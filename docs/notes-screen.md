@@ -63,7 +63,9 @@ it.
   once its preview has shown them (work/141). The list follows the vault: a
   note or folder added, changed or removed outside palace (by Claude, the
   shell, Finder, a sync or a pull) shows within two seconds, and the cursor,
-  the scroll and the preview stay where they were. `e` opens the note in
+  the scroll and the preview stay where they were. A folder that comes
+  this way arrives closed, so one line moves and not a folder's worth
+  (work/181). `e` opens the note in
   micro (where Alt-c talks to Claude), `n` new (in the folder
   under the cursor), `/` search titles, `w` only work items in progress
   (see [Work items](../README.md#work-items)), `z` zoom on the ticked projects, `t`
@@ -106,13 +108,16 @@ it.
   under the mouse. A click on it starts Claude on the item, as `:work` does; not on a done or dropped item, or a mirror's,
   where palace offers no session. Under it, for an item not closed, what
   it hands a runner run, from the scan (`contract`, desk work/190):
-  *contract trigger ✗  prompt ?  check ✓  stop ✗*, a ✓ dim,
-  then a dim line for each part that isn't ✓ with why, in the scan's
-  words, so "why doesn't the runner take this?" has its answer on the
-  item (work item 132). The list marks none of it: nearly every item
+  *contract trigger ✗  prompt ?  check ✓  stop ✗*, a ✓ dim.
+  For an item the runner is meant to take, one with a `go:`, a `loop:`
+  or `running`, a dim line follows for each part that isn't ✓ with why,
+  in the scan's words, so "why doesn't the runner take this?" has its
+  answer on the item (work items 132, 183); on any other item the note
+  starts under the one line. The list marks none of it: nearly every item
   misses a part. After a click on an item's 🤍, its
-  dead job shows above the note, with a *start again* button (see the
-  [marks](marks.md)). A desk's preview starts with replica's rows for its
+  dead job shows above the note, with a *start again* button; an item's
+  open timed Decides show there too, each with *rule: <option>*, which
+  rules it (see the [marks](marks.md)). A desk's preview starts with replica's rows for its
   project, from replica's `desk.json` (on the Mac, the copy sync makes,
   `desk-<machine>.json`): *◇ desk 07:00*, then a line per row, its mark (◎
   could close, ⏸ stalled, ⏳ yours, ★ first, ⇡ a count your act fills, ✚ a
@@ -191,7 +196,9 @@ committed" (counting notes and documents, as palace's commits do), or "not
 in git" outside any repository, as for `~/projects/Home.md`. It's looked
 up off the screen's thread as the cursor moves, so moving never waits for
 git. palace reads git without its optional locks, so that a commit made
-meanwhile, by Claude or by you, never fails on palace's `index.lock`.
+meanwhile, by Claude or by you, never fails on palace's `index.lock`. A
+repo stuck on sync an hour or more gets a chip there too, which a click can
+merge and push ([stuck.md](stuck.md), work/169).
 
 Under the top line, while work items wait on your go (*due⏳* or *go*), a
 line sums them up: this machine's by kind, each other machine's, and

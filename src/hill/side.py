@@ -101,7 +101,7 @@ def _has_focus() -> bool:
     return state == "11" or not state  # not known: as Textual starts
 
 
-CLICK_ONLY = ("work_next", "job_start", "desk_pick")
+CLICK_ONLY = ("work_next", "job_start", "desk_pick", "decide_pick")
 """The actions only a click runs, as no key binds them: hill-ops's event log
 hears them as clicks, from whichever pane drew them."""
 
@@ -164,7 +164,7 @@ def heading(note: dict, after: Text | None = None, work: str | None = None) -> T
             text.append(f" {step} ", style=_click(work))
         elif status:
             text.append(f"\n{status}", style=style)
-    text.append_text(contract_text(note.get("contract")))
+    text.append_text(contract_text(note.get("contract"), bool(note.get("contract_why"))))
     commits = note.get("to_push") or []
     style = str(note.get("to_push_style") or "")
     for i, commit in enumerate(commits[:PUSH_LINES]):
@@ -195,10 +195,11 @@ CONTRACT_PARTS = ("trigger", "prompt", "check", "stop")
 (desk work/190)."""
 
 
-def contract_text(contract: dict | None) -> Text:
+def contract_text(contract: dict | None, why: bool = False) -> Text:
     """What a work item hands a runner run, as the scan says
     (`contract`, work/132): a line of its parts with their marks, ✓ ✗ or ?,
-    a ✓ dim, then a dim line for each part that isn't ✓, saying why in the
+    a ✓ dim, then, with `why` (an item the runner is meant to take,
+    work/183), a dim line for each part that isn't ✓, saying why in the
     scan's words. Empty for no contract."""
     text = Text()
     if not isinstance(contract, dict):
@@ -210,7 +211,7 @@ def contract_text(contract: dict | None) -> Text:
         mark = str(part.get("mark") or "?")
         text.append("  " if i else "")
         text.append(f"{name} {mark}", style="dim" if mark == "✓" else "")
-    for name, part in parts:
+    for name, part in parts if why else []:
         if str(part.get("mark") or "?") != "✓":
             text.append("\n" + _clip(f"{' ' * 9}{name:<8} {part.get('why') or ''}"), style="dim")
     return text
@@ -272,7 +273,23 @@ def desk_text(desk: dict | None, pick: Callable[[int], str] | None = None) -> Te
     return text
 
 
-JOB_CSS = "#preview-job, #preview-desk { height: auto; margin-bottom: 1; }\n"
+def decide_text(decides: list | None, pick: Callable[[int], str] | None = None) -> Text:
+    """An item's open timed Decides, above the note in its preview
+    (work/179), as `note_info`'s `decide` gives them: a line each, *rule:
+    <option>* on a chip, whose click runs `pick(n)`, `n` its place, then
+    when the timer picks it and the question, clipped. Empty for none."""
+    text = Text()
+    for n, decide in enumerate(decides or []):
+        if n:
+            text.append("\n")
+        chip = f" rule: {decide.get('option') or ''} "
+        text.append(chip, style=_click(pick(n) if pick else None))
+        rest = f" auto-picks {decide.get('instant') or ''}: {decide.get('question') or ''}"
+        text.append(_clip(chip + rest)[len(chip):], style="dim")
+    return text
+
+
+JOB_CSS = "#preview-job, #preview-desk, #preview-decide { height: auto; margin-bottom: 1; }\n"
 """The dead job's view, above the note in the preview's scroll."""
 
 
@@ -693,6 +710,12 @@ def desk_pick(n: int) -> str:
     """What a click on a desk's row `n` runs here: palace selects its item
     (`desk_pick:<n>`, work/141)."""
     return f"app.key('desk_pick:{n}')"
+
+
+def decide_pick(n: int) -> str:
+    """What a click on the item's timed Decide `n` runs here: palace asks,
+    then rules it with its option (`decide_pick:<n>`, work/179)."""
+    return f"app.key('decide_pick:{n}')"
 PREVIEW_KEYS = [
     Key("↑↓", "scroll"),
     Key("e", "edit", "key('edit')"),
@@ -731,6 +754,7 @@ class PreviewApp(SideApp):
         with VerticalScroll(id="preview-frontmatter", classes="-hidden"):
             yield Static(id="preview-meta")
         with VerticalScroll(id="preview-scroll"):
+            yield Static(id="preview-decide", classes="-hidden")
             yield Static(id="preview-desk", classes="-hidden")
             yield Static(id="preview-job", classes="-hidden")
             yield Markdown(id="preview")
@@ -758,6 +782,9 @@ class PreviewApp(SideApp):
         job = note.get("job")
         self.query_one("#preview-job", Static).update(job_text(job, JOB_START))
         self.query_one("#preview-job").set_class(not job, "-hidden")
+        decide = decide_text(note.get("decide"), decide_pick)
+        self.query_one("#preview-decide", Static).update(decide)
+        self.query_one("#preview-decide").set_class(not decide, "-hidden")
         desk = desk_text(note.get("desk"), desk_pick)
         self.query_one("#preview-desk", Static).update(desk)
         self.query_one("#preview-desk").set_class(not desk, "-hidden")

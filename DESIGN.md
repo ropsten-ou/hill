@@ -71,139 +71,8 @@ stays readable whole (work/107):
 - [2026-11-09 to 2026-11-11](docs/design/decisions-2026-11-09-to-11-11.md)
 - [2026-11-14 to 2026-11-19](docs/design/decisions-2026-11-14-to-11-19.md)
 - [2026-11-20 to 2026-11-23](docs/design/decisions-2026-11-20-to-11-23.md)
-
-**2026-11-24 · A commit is refused while the export check is red.** The
-weekly publish refused palace six times for a private name or a broken
-link that a commit had let in days before, three times over a red
-`tests/test_export.py` read as a failure main already had. So hill's
-pre-commit, `deploy/export-gate`, runs the export's check on the tree
-the commit would make, from the index rather than the working tree,
-which sessions share. It refuses while that tree is red, not only when
-the commit makes it so: a red tree that got in heals at the next commit
-instead of at the publish, and a ratchet would leave it red until
-someone read the suite. A commit of `work/`, `audits/` or `deploy/`
-alone goes in unchecked, so items are written while it's red. The gate
-fails open, since a commit is undone in a second and the publish keeps
-its own check; `EXPORT_GATE=off` commits anyway (work/151). The same day the gate
-moved to hill-ops, beside the check it runs (`export/pre-commit`, hill-ops
-work/055), so hill-ops's commits pass it too and one copy takes its fixes:
-`deploy/export-gate` is a head that runs it with hill's exceptions,
-`deploy/export_known.py`, and passes with a line where it isn't there.
-
-**2026-11-24 · A tick names the projects you are on, for more than the
-zoom.** Pierre works with the list unzoomed and folds projects to
-focus, so the ticks were what said which projects he was on, and a
-ticked project differed from the next by one glyph. With some ticked,
-the others' names go dim, but not their marks: a colour in the list
-says something waits on you, and that must show in a project set aside
-too, so dimming whole projects or colouring the ticked ones (every
-colour already means a status) were ruled out. `:go all` takes only the
-ticked projects, by the same rule as the look, so what stands out is
-what it acts on; with none ticked, both are as before rather than
-`:go all` doing nothing for who never ticks. The go line keeps its
-totals whole and says what `:go all` would take, so nothing waiting
-hides behind a tick (work/152).
-
-**2026-11-25 · A button is underlined as well as on its chip.** The
-chip, `$foreground 12%`, stood off the pane at 1.25 to 1.4:1, under the
-3:1 a mark that carries meaning should reach, so the nightly audit
-found a button that hardly showed (its finding 2026-10-28-01). Of the
-three ways to 3:1, the underline is one token in `LINK_CSS` and in the
-words' colour stands off the pane at 10:1 or more in every theme. A
-share of `$foreground` reached 3:1 in all three themes only at 52%,
-where the words flip colour and the chips turn into grey blocks, far
-from the light chip asked for; an edge either side of the words would
-be code at each click, which `LINK_CSS` exists to avoid. So the 091
-look keeps its chip and gets back the underline it had dropped: a
-button now carries a prose link's mark too, and the chip is what tells
-them apart (work/153).
-
-**2026-11-25 · A screen capture is a note, previewed as the screen.**
-What only Pierre's eyes judge in a live check comes as a capture the
-test bed saves (hill-ops work/053), and he judges it where he reads
-items: palace lists `.ans` files beside the notes and the preview shows
-one as the screen it holds, from its ANSI colours. ANSI text, not an
-SVG: Textual's screenshot sees palace's own app, not the strip, the
-side panes and Claude's pane, which are the look. mdvault loads a
-non-Markdown file plain, since a picture of palace shows frontmatter
-and links that aren't the capture's own.
-
-**2026-11-25 · palace restarts onto new code by itself once you've been
-away.** The restart was the last hand in a scripted live check (hill-ops
-work/053; Pierre, 2026-11-20: straight to automatic, with a notice and a
-veto by any key, 0 off). Idle is no key or click from any terminal
-attached (tmux's client_activity), no session at work and nothing over
-the side panes. Only from a live checkout, since from the tree a save
-would set it off. Tried or kept once per pair of commits, remembered in
-a file, since palace-loop may bring back the same checkout and a retry
-each idle stretch would loop. The notice is the top line and a ↻ on
-palace's tab, so it shows while one pane shows at a time too. A change
-to hill-ops's own code still needs `:restart all`, which parks sessions:
-that half waits on reading what parking does.
-
-**2026-11-26 · `:restart all` takes the newest checkout, and a hill-ops
-change restarts it all once idle with no session running.** Since palace
-runs live checkouts (work/143), `:restart all` started hill-ops again on
-the checkout it began on, so a change to hill-ops never came up, and a
-new hill-ops that failed at start left nothing to fall back on (hill-ops
-work/053; Pierre, 2026-11-26: "go with (a)"). The `palace` command now
-runs hill-ops under palace-loop's rule, one rule for both: the newest
-checkout, else the one that ran. For hill-ops that is the hill-ops that
-ran before the restart, not `current`: `current` is proven by palace
-running, and a pair can hold a palace that runs and a hill-ops that
-doesn't, so one record for both would let either half's fallback name
-the other's broken checkout. Only a restart falls back, since a first
-start that ends at once may be a `--resume` list you left. palace
-hears which checkout hill-ops runs, so it sees a change to hill-ops's
-own code after its own restarts, and restarts it all by itself only
-while no Claude session runs (Pierre, 2026-11-20, auto-picked
-2026-11-26): an idle session may have a background task that would die
-with it, and a parked one has none.
-
-**2026-11-26 · More than one finding is proposed a night: one per
-split, and the top one from use.** One at a time was there so each
-change is judged against the palace it lands in. In a month it gave no
-such judgment ("too small to read as one" each time), findings came
-faster than one at a time shipped them (47 in 32 nights, 40 never
-proposed), and the 4 that began from a count of use ranked 15th to 39th
-behind findings graded on a whole screen's hours (hill work/155). Now
-the hold is per split: while an accepted finding's item is open, its
-split proposes nothing; every other split proposes its top open
-finding, and the top open finding from use is proposed whatever its
-rank (hill work/156; Pierre, 2026-11-26: "go with (a)", then "a, go").
-The split is the screen for now, since the counts split per screen
-already. Notes holds 26 of the 41 open findings, so Notes stays at one
-at a time until the split can be the count a change names (work/157):
-the rule is worded on the split so that change needs no rewording. A
-signal ranks on its own count among the signals, not against screens'
-hours, which it would never reach.
-
-**2026-11-26 · A shipped change is checked by a script, keyed by its
-change.** In a month the reports reached no verdict on a change
-(hill work/155). Now a change names the count it should move and which
-way, in its own line of `audits/checks.jsonl`, and `audit/check.py`
-compares that count per hour of palace use over the 14 days of use
-nearest the change on each side, a session placed by the version it
-ran (`hello` and `start` carry them), not by the day. A line per
-change, not a field of a finding: the first changes to check came from
-no finding, and an accepted finding's row moves its screen's split
-(Pierre, 2026-11-26: "go with (a)"). A machine-day is the unit, since
-picks cluster by it, and the smallest change the days before could
-show is said before the after exists, so "no change it could show" is
-a reading, not a shrug. The nightly keeps the rows, since the logs go
-after 30 days.
-
-**2026-11-27 · The band asks palace through one command file.** A click
-on the band's status sets the item's status (hill work/159), and the mod
-can write files but not call palace. It writes one palace command line
-to a file beside `$PALACE_SELECT`, and palace runs it only if the
-command is on `claude.ASKABLE` (`set-status` for now), on the session's
-own item. One channel and one writer: the status goes through
-`set_status`, so `since:` and the goes row that credits your input come
-with it, where the mod editing the item would be a second writer that
-skips them; and the next band mark that acts is a line on the list, not
-a file and reader of its own (Pierre, 2026-11-27: "go with a"). The
-path isn't exported, so Claude doesn't write it by mistake for a click.
+- [2026-11-24 to 2026-11-25](docs/design/decisions-2026-11-24-to-11-25.md)
+- [2026-11-26 to 2026-11-27](docs/design/decisions-2026-11-26-to-11-27.md)
 
 **2026-11-29 · An Overview pick shows the session and keeps the focus.**
 A pick of a your-turn line in the Overview (*due⏳*, *go*, *decide 2❓*,
@@ -218,3 +87,135 @@ click on the mark in the list still takes the focus there. A pick only
 selects, which is what a pick does everywhere else in the Overview,
 rather than the offer ignoring a Ret just after a pick, a timing rule
 in a second place (Pierre, 2026-11-29: "A for 162 and 163 too").
+
+**2026-11-30 · An item names a session once it asks something.** palace
+wrote an item's `session:` when a session started: before Claude ran for a
+launch, and at SessionStart after `/clear`. A session started and left
+then replaced the item's pointer and stayed an uncommitted change: one
+item named an empty session (no turn, 90 s) for ten days over its real
+last one, so `claude --resume` would have opened nothing (hill
+work/168). Now the first question writes it, from the
+UserPromptSubmit hook, which Claude Code also fires for a question given on
+its command line (the offer's, the cold handoff). palace knows its own
+session from the launch's state file instead, so the item's line is left
+to say one thing: the last session that worked on it. Cleaning up the
+leftovers such a line made belongs to the folder's sync, not to palace.
+
+**2026-12-01 · The light palette is held to contrast; the glyphs carry the
+status.** textual-light's status colours read at 1.6 to 3.5:1 on its grey
+panes, so the preview's *next* label and the list's dots were hard to read
+(hill work/170, two audit findings). Each light shade is now its hue
+darkened to 4.5:1 on the darkest background words are drawn on, a chip,
+and a test reads those backgrounds from Textual's theme, so a theme change
+fails it rather than drifting. Darker, red, orange and yellow come close;
+since work/162 the glyph's shape says the status, so closeness costs a
+glance at most. The list's cursor line is dark blue while the list has the
+focus, where any dark shade vanishes, so there a mark takes its dark
+theme's shade (Pierre's ruling).
+
+**2026-12-01 · A click rules a timed Decide; an untimed one stays typed.**
+86% of rulings go as recommended, and a timed Decide names its option in
+its timer, `(auto-pick at <instant>: <option>)`, a fixed place a script
+reads already (./runner ticks it). So a click on *rule: <option>* in the
+preview rules it now, after a question as `:go` asks, written as the
+runner writes its tick but as Pierre's, `Decided <day>: <option>
+(Pierre: "by click in palace"; recommended: <option>)`, committed alone
+and pushed through the go's claim path, or typed into the item's own idle
+session, since one item has one live session. An untimed Decide's option
+is prose, which palace doesn't parse into an action, as a next step's
+isn't (2026-10-27); a loop item's asks stay its driver's. The go a ruled
+`run next: as written` gives is scan's to read, not palace's, so a
+ruling typed in a session or written by hand gets it too (Pierre's (c),
+hill work/179).
+
+**2026-12-01 · A stuck repo's chip merges and pushes on a click.** A repo
+stuck on sync showed only as an Overview line, missed while it grew (Pierre,
+2026-11-30), and a session merged and pushed by hand five times that day.
+palace's top line is always on screen and its use is clicks, so a repo
+stuck 4 runs (an hour of sync's timer) gets a chip there, and a click and a
+yes run integrate then the push on the machine named (hill work/169). The
+yes is the word for the push, a public repo's too. Only the notes integrate
+and a push fix get the click: a fetch that failed, a login or a runner's
+fold need something else, so their chip says the note. palace reads one
+file on each machine, which holds both machines' rows (desk
+work/229), so there is one reader and one rule for when a row is stale.
+
+**2026-12-02 · palace records its own stalls.** The list stopped answering
+for seconds at a time on the home machine, and the only measure was a
+headless timing of one function (work/181). So palace keeps its own record:
+a thread pings the screen's loop and writes what every thread was in when
+the answer is late, and each re-read of the folder writes how long its
+parts took and how many notes differed. A fix is then judged against the
+record before it and after it, and a stall with a cause nobody thought of
+names itself. The record is a file of palace's own, not hill-ops's event
+log: an error there is a signal the nightly audit judges, and a stall's
+line holds function names, which mean nothing to the strip. Always on, no
+setting: a record that has to be switched on isn't there when it's needed.
+
+**2026-12-02 · A re-read keeps what didn't change.** The record of stalls
+(above) showed every reload of the list a stop of 4 seconds on the home
+machine, 3.6 of them reading and parsing all 3,500 notes again, about one
+reload in two with no note changed at all (git or the scan said something
+new, a session turned busy or idle), and one every 9 seconds at the median
+(work/181). The reload stays one function with one path: mdvault keeps
+each note it read and reads again only those whose size or time changed,
+so every caller gets it without a rule of its own for when a re-read is
+needed. Where a kept note's links point is looked up again when a folder
+changes, since a link to a folder is a link to its README. The Overview's
+lines take an item's `next:` from the note as read with the list rather
+than reading 80 files again, and a path's links are followed once until
+the vault next changes. A folder that comes from outside arrives closed
+(Pierre, 2026-12-02): one line moves, not a folder's worth.
+
+**2026-12-02 · What a path leads to holds while the vault's shape does.**
+The first after of work/181 still read 356 ms a reload at the median on
+the home machine, where 300 is felt: a note saved through a temporary
+file and a rename moves its folder's time, which mdvault took for a
+change of layout and looked every kept link up again, and palace followed
+every note's path again, links and all, after any note's change, and
+again for each session's line and the notes in sight. mdvault's shape now
+moves only when a name or a link in a folder does, and palace keeps where
+each path leads while it stays (`real()`), one rule for every caller.
+
+**2026-12-03 · The contract's why where a run is meant.** The preview
+put a dim line under the contract for each part not ✓, so the note
+started up to four lines lower on 117 of 118 open items, for lines that
+tell items apart little (the usability audit's 2026-11-21-02, accepted
+by Pierre for work/183). The why answers "why doesn't the runner take
+this?", a question only an item the runner is meant to take raises: one
+with a `go:`, a `loop:` or `running`. Those keep the lines; every other
+item keeps the one contract line. Not a click to open them: a state the
+preview keeps per item is a second path for one line's worth.
+
+**2026-12-03 · A line's help in parts, by line break.** With the help on
+the top row of Claude's side (work/182) there are rows to spare, and the
+help was still one run: an item's `Next:` started mid-row, and what a
+pick does came after a long sentence, where a cut took it. palace now
+writes a line break between the parts and puts the short ones first; the
+panel gives each a row beside Claude and runs them on under the lines,
+in its three rows (work/185, Pierre: "now that we have more space, we
+could improve the message layout"). Not a field per part in the
+`overview` message (`next`, `pick`): the panel would then know what
+palace's lines mean, and each new kind of line would change both.
+Pierre found that "a bit flat", so the help is sent as spans, as a
+line's text already is, with bold for what to read first. Not Rich
+markup in the string: a `[` in a `next:` would read as a tag.
+
+**2026-12-04 · A go asked from outside the screen.** The go was palace's
+keys and "go" typed into a session palace started; a desk session asked
+for one typed `:go` into the strip through hill-ops's tmux socket, and
+the phone had no way at all (work/186, parker 009's ruling). palace now
+takes a request, a file in its state folder, and gives it as `:go ITEM`,
+on the same checks, asking nothing, and answers in a file beside it how
+it went. This widens two earlier lines: the band's command file runs two
+commands on its own session's item and isn't exported (work/159, 166),
+and the go is yours (work/114). Here any process of your account may
+write a request for any item, and the request is the go: its `by` is a
+label palace writes into the commit, not a check (Pierre, 2026-12-04,
+by click in palace, recommended). A secret the caller holds was
+weighed and left: processes of the account can already push and type
+into the strip, so it would be a second thing to keep for no line held.
+Not a confirm on the screen: nobody is there when the phone asks. Not
+the strip's keystrokes: they land in a screen Pierre may be using, need
+the socket, the strip's state and pane ids, and answer nothing a caller
+can read.

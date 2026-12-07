@@ -7,6 +7,7 @@ import json
 import os
 import pty
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -47,11 +48,15 @@ def pane(key, cwd, typed, tmp_path, done=False, mirror=None, kill=None):
 
 def test_a_sessions_program_waits_for_ret_then_becomes_claude_on_a_new_session(item, tmp_path):
     cwd = item.parents[1]
+    before = item.read_text()
     shown, started = pane(item, cwd, "what now\n", tmp_path)
     assert "Claude on projects 001" in shown and "It starts a new session." in shown
-    session = claude.item_session(str(item))
-    assert session and len(session) == 36  # an id palace picked, written before Claude started
-    assert "status: doing  # kept" in item.read_text()  # nothing else changes
+    session = started["argv"][7]
+    assert len(session) == 36  # an id palace picked
+    # The item names it only once the session asks something, from its hook (work/168): a
+    # session started and left changes nothing, and keeps the item's last session.
+    assert item.read_text() == before and claude.item_session(str(item)) is None
+    assert started["state"]["session"] == session  # palace knows its own session before any hook
     settings = str(state_home() / "claude" / "settings.json")
     # Named for other sessions' ListAgents and SendMessage: project and item.
     assert started["argv"] == ["--name", "projects/001", "--settings", settings, "--plugin-dir", str(claude.MOD),
@@ -148,8 +153,8 @@ def test_it_carries_on_the_session_the_item_names_if_claude_has_it(item, tmp_pat
     item.write_text(item.read_text().replace("since:", "session: s1\nsince:"))
     shown, started = pane(item, cwd, "\n", tmp_path)
     assert "It starts a new session." in shown  # Claude Code doesn't have s1
-    assert started["argv"][6] == "--session-id" and claude.item_session(str(item)) != "s1"
-    item.write_text(item.read_text().replace(f"session: {claude.item_session(str(item))}", "session: s1"))
+    assert started["argv"][6] == "--session-id" and started["argv"][7] != "s1"
+    assert claude.item_session(str(item)) == "s1"  # until the new session asks something (work/168)
     transcript = claude.transcript(str(cwd), "s1")
     assert transcript.parent.name == str(cwd).replace("/", "-").replace("_", "-").replace(".", "-")
     transcript.parent.mkdir(parents=True)
@@ -191,12 +196,11 @@ def test_a_cold_session_starts_anew_on_the_items_file(item, tmp_path, ago, token
         assert started["argv"][6:] == ["--resume", "s1", "and the docs"]
         return
     assert "Session s1 went cold at" in shown and "280k tokens" in shown and "new session on the item" in shown
-    session = claude.item_session(str(item))
-    assert session != "s1"
+    session = started["argv"][7]
+    assert session != "s1" and claude.item_session(str(item)) == "s1"
     assert started["argv"][6:] == ["--session-id", session, "Carry on work/001-ask.md from its file; "
                                    "next: write the tests\n\nand the docs"]
     # r resumes it all the same.
-    item.write_text(item.read_text().replace(f"session: {session}", "session: s1"))
     _, started = pane(item, cwd, "r\n", tmp_path)
     assert started["argv"][6:] == ["--resume", "s1"]
 
@@ -272,11 +276,12 @@ def test_a_projects_big_cold_session_starts_anew(tmp_path):
     shown, started = pane(cwd, cwd, "and the docs\n", tmp_path)
     assert "Session s1 went cold at" in shown and "it starts a new session." in shown
     assert "item's file" not in shown and f"{claude.RESUME} and Ret resumes s1 instead" in shown
-    session = claude.session_of(str(cwd))
-    assert session != "s1"
+    session = started["argv"][7]
+    assert session != "s1" and claude.session_of(str(cwd)) == "s1"  # nothing asked yet (work/168)
     assert started["argv"][6:] == ["--session-id", session, "and the docs"]  # no carry_on: no file
     _, started = pane(cwd, cwd, "\n", tmp_path)
-    assert started["argv"][6:] == ["--session-id", claude.session_of(str(cwd))]  # Ret alone: no question
+    assert started["argv"][6] == "--session-id" and started["argv"][7] not in ("s1", session)
+    assert started["argv"][8:] == []  # Ret alone: no question
     # r resumes it all the same.
     claude.write_session(str(cwd), "s1")
     _, started = pane(cwd, cwd, "r\n", tmp_path)
@@ -289,8 +294,8 @@ def test_n_starts_a_new_session_at_a_warm_items_offer(item, tmp_path):
     reply(claude.transcript(str(cwd), "s1"), 30 * 60, 280_000)
     shown, started = pane(item, cwd, "n\n", tmp_path)
     assert f"{claude.NEW} and Ret starts a new session instead" in shown
-    session = claude.item_session(str(item))
-    assert session != "s1"
+    session = started["argv"][7]
+    assert session != "s1" and claude.item_session(str(item)) == "s1"
     assert started["argv"][6:] == ["--session-id", session, "Carry on work/001-ask.md from its file; "
                                    "next: write the tests"]
 
@@ -302,8 +307,8 @@ def test_n_starts_a_new_session_at_a_warm_desks_offer(tmp_path):
     reply(claude.transcript(str(cwd), "s1"), 30 * 60, 280_000)
     shown, started = pane(cwd, cwd, "n\n", tmp_path)
     assert f"{claude.NEW} and Ret starts a new session instead" in shown
-    session = claude.session_of(str(cwd))
-    assert session != "s1"
+    session = started["argv"][7]
+    assert session != "s1" and claude.session_of(str(cwd)) == "s1"  # nothing asked yet (work/168)
     assert started["argv"][6:] == ["--session-id", session]  # n is never Claude's
 
 
@@ -320,11 +325,13 @@ def test_n_where_a_new_session_starts_anyway_is_ret(item, tmp_path, ago):
         assert started["argv"][8] == "Carry on work/001-ask.md from its file."
 
 
-def test_a_projects_notes_share_its_session(tmp_path):
+def test_a_projects_notes_share_its_session(tmp_path, monkeypatch, capsys):
     cwd = tmp_path / "vault" / "garden"
     cwd.mkdir(parents=True)
     _, started = pane(cwd, cwd, "hello\n", tmp_path)
     session = started["argv"][7]
+    monkeypatch.setenv(claude.KEY, str(cwd))  # its first question, as Claude Code's hook gives it (work/168)
+    hook(monkeypatch, capsys, "UserPromptSubmit", session_id=session, prompt="hello")
     assert claude.session_of(str(cwd)) == session  # kept in palace's state folder
     assert json.loads((state_home() / "claude" / "sessions.json").read_text()) == {str(cwd): session}
 
@@ -374,6 +381,31 @@ def test_the_hooks_say_how_the_session_stands(item, monkeypatch, capsys):
     # longer runs.
     hook(monkeypatch, capsys, "SessionEnd", session_id="s1")
     assert claude.read_states()[key]["state"] is None and claude.read_states()[key]["pane"] == "%5"
+
+
+def test_the_items_session_is_written_at_its_first_question_not_at_its_start(item, monkeypatch, capsys):
+    """work/168: a session that starts and asks nothing, a pane opened and left or a /clear
+    with nothing after it, leaves the item's `session:` naming the last session that did."""
+    key = str(item)
+    item.write_text(item.read_text().replace("since:", "session: s0\nsince:"))
+    monkeypatch.setenv(claude.KEY, key)
+    before = item.read_text()
+    hook(monkeypatch, capsys, "SessionStart", session_id="s1", source="startup")
+    hook(monkeypatch, capsys, "Stop", session_id="s1")
+    assert item.read_text() == before  # started, asked nothing
+    hook(monkeypatch, capsys, "UserPromptSubmit", session_id="s1", prompt="what now")
+    assert claude.item_session(key) == "s1"
+    hook(monkeypatch, capsys, "SessionStart", session_id="s2", source="clear")
+    assert claude.item_session(key) == "s1"  # a /clear's new id waits for its first question too
+    hook(monkeypatch, capsys, "UserPromptSubmit", session_id="s2", prompt="and now")
+    assert claude.item_session(key) == "s2"
+    # A project's session, its desk, the same: the project's last is one that asked.
+    cwd = str(item.parents[1])
+    monkeypatch.setenv(claude.KEY, cwd)
+    hook(monkeypatch, capsys, "SessionStart", session_id="d1", source="startup")
+    assert claude.session_of(cwd) is None
+    hook(monkeypatch, capsys, "UserPromptSubmit", session_id="d1", prompt="hello")
+    assert claude.session_of(cwd) == "d1"
 
 
 def test_the_hook_keeps_why_the_session_ended_until_it_starts_again(item, monkeypatch, capsys):
@@ -521,6 +553,7 @@ def test_two_hills_never_see_each_others_sessions(item, tmp_path, monkeypatch, c
     monkeypatch.setenv(claude.KEY, key)
     monkeypatch.setenv("HILL_RUN", str(tmp_path / "hill-1"))
     hook(monkeypatch, capsys, "SessionStart", session_id="s1", source="startup")
+    hook(monkeypatch, capsys, "UserPromptSubmit", session_id="s1", prompt="hello")
     claude.keep_shown(key, cwd)
     claude.select_file(key).write_text("README.md\n")
     claude.write_session(cwd, "p1")  # a project's last session outlives hill-ops
@@ -807,6 +840,46 @@ def test_go_at_the_offer_claims_the_item_and_pushes_it_before_claude_starts(clon
     assert [(r["item"], r["kind"]) for r in rows] == [("projects/work/001-a.md", "single")]
 
 
+def test_the_claims_line_says_ctrl_c_waits(clones, tmp_path):
+    """The claim ignores Ctrl-C so it is never left half made, and its line
+    says so before you press anything (work/172)."""
+    other, item, origin = clones
+    shown, started = pane(item, item.parents[1], "go\n", tmp_path)
+    assert "claiming it (a fetch first; Ctrl-C waits)…" in shown
+
+
+STILL_CODE = """
+from pathlib import Path
+from hill import go
+from hill.claude import _uninterrupted
+with _uninterrupted():
+    done = go._git(Path("."), "status")
+print("git", done.returncode)
+"""
+
+
+def test_a_ctrl_c_while_claiming_says_so_and_its_git_finishes(tmp_path):
+    """A Ctrl-C reaches the whole foreground group: the claim says it is
+    still claiming, and its git, in a session of its own, never gets it, so
+    the claim lands (work/172)."""
+    bin = tmp_path / "bin"
+    bin.mkdir()
+    started, landed = tmp_path / "started", tmp_path / "landed"
+    (bin / "git").write_text(f"#!/bin/sh\ntouch {started}\nsleep 1\ntouch {landed}\n")
+    (bin / "git").chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin}{os.pathsep}{os.environ['PATH']}"}
+    child = subprocess.Popen([sys.executable, "-c", STILL_CODE], cwd=tmp_path, env=env, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    deadline = time.monotonic() + 10
+    while not started.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    os.killpg(child.pid, signal.SIGINT)  # what the terminal's Ctrl-C does
+    out, err = child.communicate(timeout=10)
+    assert "Still claiming: it can't be left half made" in out, err
+    assert landed.exists(), "git was cut off"
+    assert child.returncode == 0 and "git 0" in out, err
+
+
 def test_go_at_the_offer_on_an_item_the_other_machine_gave_its_go_starts_nothing(clones, tmp_path):
     other, item, origin = clones
     from hill.go import claim
@@ -983,6 +1056,7 @@ def test_only_go_alone_on_an_item_waiting_on_it_claims_anything(clones, monkeypa
     if status != "ready":
         item.write_text(READY.replace("status: ready", f"status: {status}"))
         git(item.parents[1], "commit", "-q", "-am", status)
+    item.write_text(item.read_text().replace("---\n# ", "session: s1\n---\n# ", 1))  # the session's own, at its first question
     before, log = item.read_text(), git(item.parents[1], "log", "--oneline")
     monkeypatch.setattr(hill.go, "_git", lambda *a, **k: pytest.fail("git ran"))
     assert typed(monkeypatch, capsys, str(item), prompt) is None

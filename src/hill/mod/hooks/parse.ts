@@ -52,6 +52,14 @@ export function parseItem(path: string, text: string): Item | null {
  * _STATUS_KEYS): the chips a press on the band's status shows. */
 export const STATUSES = ['open', 'ready', 'doing', 'waiting', 'running', 'done', 'dropped'] as const
 
+/** Each status's glyph, palace's (app.py's GLYPHS, and DROPPED's hole): the
+ * shape says what it waits on, so a status reads without its colour too
+ * (hill work item 162). None for doing, which palace marks with none; the
+ * band draws its dot. tests/test_mod_glyphs.py checks it against app.py. */
+export const GLYPHS: Record<string, string> = {
+  open: '○', ready: '▶', waiting: '□', running: '◐', done: '✓', dropped: '🕳️',
+}
+
 /** The band's command file, beside $PALACE_SELECT (claude.py's
  * command_file): '' when that isn't a palace session's .select. */
 export function commandFileOf(selectFile: string): string {

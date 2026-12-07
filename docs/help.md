@@ -34,7 +34,10 @@ time: asked again while it runs, palace says it's already running. Each
 gets 300 seconds. Quitting or restarting palace while one runs stops it,
 with what it started (SIGTERM, then SIGKILL 1.5 seconds later), so palace
 ends at once rather than waiting for it; hill-ops's event log says
-"sync stopped: palace quit" (or "restarted"). The scan palace runs on its
+"sync stopped: palace quit, before it finished: some repos may not be
+pulled or pushed" (or "restarted"), since `./sync --pull` goes repo by
+repo. `:restart all` ends hill-ops's strip with palace, so the palace that
+starts says it once more, where you see it (work/174). The scan palace runs on its
 own when a work item changes stops the same way, silently.
 
 Space opens the key tree in hill-ops's strip (see "The key tree" in

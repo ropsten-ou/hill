@@ -18,11 +18,14 @@ import pytest
 from rich.cells import cell_len
 from rich.style import Style
 from textual import events
+from textual.geometry import Size
 from textual.worker import WorkerCancelled
 
 import hill
 import hill.app
+import hill.asked
 import hill.job
+import hill.stuck
 import hill.sync
 import hill_client
 from keyline import Keyline
@@ -475,15 +478,20 @@ def test_the_overview_words_a_wait_and_puts_it_below_the_rule(env, strip, work_s
         " □ projects 011 011-once ⌛",  # a target of 1: nothing to count
         " □ projects 012 012-old-count ⌛",  # a scan that didn't say n and gte
     ]
-    help = {line["id"].rpartition("/")[2]: line["help"] for line in lines if not line.get("separator")}
-    assert help["007-ask.md"] == "Waits for your answer. Next: step"
-    assert help["005-count.md"] == "Waits for something to finish. Waits for ledger.jsonl 1/2. Next: step"
-    assert help["001-day.md"] == "Waits until 2026-10-20. Next: step"
+    help = {line["id"].rpartition("/")[2]: _help_of(line) for line in lines if not line.get("separator")}
+    assert help["007-ask.md"] == "Waits for your answer.\nNext: step"
+    assert help["005-count.md"] == "Waits for something to finish.\nWaits for ledger.jsonl 1/2.\nNext: step"
+    assert help["001-day.md"] == "Waits until 2026-10-20.\nNext: step"
     assert help["002-item.md"] == "Waits on 049."
-    assert help["003-elsewhere.md"] == "Waits on beta 005. Next: step"
-    assert help["004-event.md"] == "Waits for a Timeshift restore on build-box. Next: step"
-    assert help["006-many.md"] == "Waits on 061, on 062, on 063, on 064. Next: step"
-    assert help["010-loop.md"] == "Waits for suite50.out 7/50. Next: step"
+    assert help["003-elsewhere.md"] == "Waits on beta 005.\nNext: step"
+    assert help["004-event.md"] == "Waits for a Timeshift restore on build-box.\nNext: step"
+    assert help["006-many.md"] == "Waits on 061, on 062, on 063, on 064.\nNext: step"
+    assert help["010-loop.md"] == "Waits for suite50.out 7/50.\nNext: step"
+    # Bold for what to read first (work/185): the standing, then the label Next:, the rest plain.
+    spans = {line["id"].rpartition("/")[2]: line["help"] for line in lines if not line.get("separator")}
+    assert spans["005-count.md"] == [["Waits for something to finish.", "bold"], ["\n", ""],
+                                     ["Waits for ledger.jsonl 1/2.", ""], ["\n", ""], ["Next: ", "bold"], ["step", ""]]
+    assert spans["002-item.md"] == [["Waits on 049.", "bold"]]
 
 
 def test_a_line_packs_its_marks_against_the_border_and_gives_them_up_when_narrow(env, strip, work_scan, scripts):
@@ -595,7 +603,7 @@ def test_the_overview_lists_what_waits_on_you_and_a_pick_selects_it(env, strip, 
     ]
     assert [line.get("id") for line in overview["lines"]][:6] == [
         None, "projects/work/006-talks.md", "projects/work/004-busy.md", None, ":go all", "projects/work/001-ask.md"]
-    assert overview["lines"][5]["help"] == "Your turn. Next: the next step"
+    assert _help_of(overview["lines"][5]) == "Your turn.\nNext: the next step"
     assert overview["title"] == "Overview" and overview["verb"] == "select"
     assert "last scan" in overview["where"] and overview["where"].endswith(" on mac")
     assert result["current"] == "002-go"
@@ -753,8 +761,9 @@ def test_the_overview_shows_what_sync_could_not_do_first(env, strip, work_scan, 
     ]
     assert plain[3].startswith(" ⚠ sync last ran 2026-10-05 ") and plain[3].endswith(" on mac")
     assert plain[4:] == [{"separator": True, "label": "items"}, " □ projects 001 001-ask"]
-    assert lines[1]["id"] == "projects/README.md" and "sync couldn't do this" in lines[1]["help"]
-    assert "has it stopped?" in lines[3]["help"]
+    assert lines[1]["id"] == "projects/README.md" and "sync couldn't do this" in _help_of(lines[1])
+    assert _help_of(lines[1]).split("\n")[1] == "Once it's fixed, the timer pulls it within 15 minutes, or :sync now."
+    assert "\nHas it stopped?" in _help_of(lines[3])
     assert result["current"] == "README"
 
 
@@ -811,6 +820,136 @@ def test_sync_is_late_after_an_hour(work_scan):
     assert read_sync(then + timedelta(hours=1))["late"].endswith(" on mac")
     (work_scan.parent / "projects-sync.json").unlink()
     assert read_sync() == {}
+
+
+def _stuck_sync(work_scan, rows):
+    """projects-sync.json with these stuck rows, as sync writes them since desk work/229."""
+    work_scan.parent.mkdir(exist_ok=True)
+    (work_scan.parent / "projects-sync.json").write_text(json.dumps(
+        {"synced": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"), "host": "mac", "pull": True,
+         "stuck": rows}))
+
+
+STUCK_ROWS = [{"repo": "server: hill", "note": "server: 14 to pull", "ticks": 6, "since": "2026-12-01T09:15Z",
+               "host": "server"},
+              {"repo": "lantern", "note": "fetch failed", "ticks": 5, "since": "2026-12-01T09:30Z", "host": "mac"},
+              {"repo": "atelier", "note": "3 to pull", "ticks": 3, "since": "2026-12-01T10:00Z", "host": "mac"}]
+
+
+def test_read_sync_gives_a_chip_per_repo_stuck_four_ticks_or_more(work_scan):
+    _stuck_sync(work_scan, STUCK_ROWS)
+    chips = read_sync()["chips"]
+    assert [(c.repo, c.host, c.ticks, c.fixable) for c in chips] == [("hill", "server", 6, True),
+                                                                       ("lantern", "mac", 5, False)]
+    assert len(read_sync()["stuck"]) == 3  # the Overview still lists every row
+
+
+def _chip_click(words):
+    async def click(app, pilot):
+        header = app.get_screen_notes().query_one("#header")
+        at = str(header.render()).index(words)
+        await pilot.click(header, offset=(1 + at + 3, 0))
+    return click
+
+
+def test_the_top_line_shows_a_stuck_repos_chip(env, strip, work_scan, scripts, monkeypatch):
+    monkeypatch.setattr(hill.app, "this_host", lambda: "mac")
+    _stuck_sync(work_scan, STUCK_ROWS)
+    header = drive(size=(300, 36))["header"]
+    assert header.startswith("⚠ server: hill stuck ×6 · ⚠ lantern stuck ×5 · palace · "), header
+    assert "atelier stuck" not in header
+
+
+def test_past_two_chips_the_top_line_says_how_many_more(env, strip, work_scan, scripts, monkeypatch):
+    monkeypatch.setattr(hill.app, "this_host", lambda: "mac")
+    rows = [{"repo": f"r{n}", "note": "3 to pull", "ticks": 9 - n, "host": "mac"} for n in range(4)]
+    _stuck_sync(work_scan, rows)
+    header = drive(size=(300, 36))["header"]
+    assert header.startswith("⚠ r0 stuck ×9 · ⚠ r1 stuck ×8 · +2 more · palace · "), header
+
+
+def test_a_click_on_a_stuck_chip_asks_then_merges_and_pushes_on_its_machine(env, strip, work_scan, scripts,
+                                                                            monkeypatch):
+    _stuck_sync(work_scan, STUCK_ROWS)
+    monkeypatch.setattr(hill.app, "this_host", lambda: "mac")
+    ran, told = [], []
+    monkeypatch.setattr(hill.app.jobs, "run", lambda argv, seconds, stop=None: ran.append(argv) or (0, "To x"))
+    monkeypatch.setattr(hill.app.PalaceApp, "notify", lambda self, message, **kw: told.append(message))
+    drive(_chip_click("server: hill stuck"), _answer(strip, None), _settle, size=(300, 36))
+    assert strip.asked()[-1]["question"] == ("Merge origin into hill on server and push? "
+                                             "(integrate, then git push) Ret yes, Esc no")
+    assert ran == []  # Esc: nothing
+    drive(_chip_click("server: hill stuck"), _answer(strip, "yes"), _settle, size=(300, 36))
+    assert ran == [hill.stuck.fix_argv(hill.stuck.Chip("hill", "server", 6, ("14 to pull",), True), "mac")]
+    assert told[-1] == "hill on server: merged and pushed; the chip goes at sync's next run"
+    assert ("sync_fix(0)", "click", "List") in used(strip)
+
+
+def test_a_fix_that_fails_says_why_and_tells_hills_log(env, strip, work_scan, scripts, monkeypatch):
+    _stuck_sync(work_scan, STUCK_ROWS)
+    monkeypatch.setattr(hill.app, "this_host", lambda: "mac")
+    told = []
+    monkeypatch.setattr(hill.app.jobs, "run", lambda argv, seconds, stop=None: (3, "integrate: refused: a clash"))
+    monkeypatch.setattr(hill.app.PalaceApp, "notify", lambda self, message, **kw: told.append(message))
+    drive(_chip_click("server: hill stuck"), _answer(strip, "yes"), _settle, size=(300, 36))
+    assert told[-1] == "hill on server: integrate refused, nothing touched: refused: a clash"
+    assert ("error", {"what": "sync fix: integrate refused"}) in strip.sent
+
+
+def test_at_palaces_usual_width_the_first_chip_is_whole(env, strip, work_scan, scripts, monkeypatch):
+    """The bed's list is about 30 columns: the chip comes first, so it isn't cut (work/169)."""
+    monkeypatch.setattr(hill.app, "this_host", lambda: "mac")
+    _stuck_sync(work_scan, STUCK_ROWS)
+    assert "⚠ server: hill stuck ×6" in drive()["header"]
+
+
+def test_once_pushed_the_chip_says_so_and_a_click_asks_nothing_until_sync_drops_it(env, strip, work_scan, scripts,
+                                                                                   monkeypatch):
+    _stuck_sync(work_scan, STUCK_ROWS)
+    monkeypatch.setattr(hill.app, "this_host", lambda: "mac")
+    ran = []
+    monkeypatch.setattr(hill.app.jobs, "run", lambda argv, seconds, stop=None: ran.append(argv) or (0, ""))
+
+    async def check(app, pilot):
+        header = str(app.get_screen_notes().query_one("#header").render())
+        assert header.startswith("✓ hill pushed · "), header
+        asked = len(strip.asked())
+        app.action_sync_fix(0)
+        assert len(strip.asked()) == asked and len(ran) == 1
+        # sync's next run drops the row: the chip goes, and so does the pushed mark.
+        _stuck_sync(work_scan, STUCK_ROWS[1:])
+        notes = app.get_screen_notes()
+        notes.sync = read_sync()
+        notes.update_header()
+        assert str(notes.query_one("#header").render()).startswith("⚠ lantern stuck ×5 · "), header
+        assert app.sync_fixed == set()
+
+    drive(_chip_click("server: hill stuck"), _answer(strip, "yes"), _settle, check, size=(300, 36))
+
+
+def test_while_a_runner_run_is_on_the_repo_a_click_waits(env, strip, work_scan, scripts, monkeypatch):
+    _stuck_sync(work_scan, STUCK_ROWS)
+    monkeypatch.setattr(hill.app, "this_host", lambda: "mac")
+    monkeypatch.setattr(hill.app, "_work_scan", lambda: {"items": [
+        {"path": "hill/work/180-x.md", "job": {"state": "alive", "name": "server:systemd:item-run-cafea8af.service"}}]})
+    told, asked = [], len(strip.asked())
+    monkeypatch.setattr(hill.app.PalaceApp, "notify", lambda self, message, **kw: told.append(message))
+    drive(_chip_click("server: hill stuck"), _settle, size=(300, 36))
+    assert len(strip.asked()) == asked
+    assert told[-1] == ("hill on server: a runner run is on hill/work/180-x.md now, and a push meanwhile sets it "
+                        "aside; click again once it ends")
+
+
+def test_a_click_on_a_chip_integrate_cant_fix_says_its_note(env, strip, work_scan, scripts, monkeypatch):
+    monkeypatch.setattr(hill.app, "this_host", lambda: "mac")
+    _stuck_sync(work_scan, STUCK_ROWS)
+    ran, told = [], []
+    monkeypatch.setattr(hill.app.jobs, "run", lambda argv, seconds, stop=None: ran.append(argv) or (0, ""))
+    monkeypatch.setattr(hill.app.PalaceApp, "notify", lambda self, message, **kw: told.append(message))
+    asked = len(strip.asked())
+    drive(_chip_click("lantern stuck"), _settle, size=(300, 36))
+    assert ran == [] and len(strip.asked()) == asked
+    assert told[-1] == "lantern on mac: fetch failed: a click can't fix this (integrate and a push can't); the Overview has it"
 
 
 def test_w_shows_only_work_in_progress(env, strip):
@@ -947,6 +1086,38 @@ async def _outside(app):
     await asyncio.sleep(0.3)
 
 
+def test_each_reload_is_a_line_in_palaces_record_of_its_stalls(env, monkeypatch, state_home):
+    """work/181: who asked for the re-read, how long each part took and how
+    many notes differed from the read before; the watch runs with palace and
+    stops with it."""
+    monkeypatch.setattr(hill.app, "POLL_SECONDS", 0.05)
+    vault = env.root / "vault"
+    seen = {}
+
+    def add(app):
+        seen["watching"] = app.stalls.watching
+        (vault / "ideas").mkdir()
+        (vault / "ideas" / "New.md").write_text("new")
+        (vault / "Projects.md").unlink()
+
+    drive(add, _outside)
+    record = state_home / "stalls.jsonl"
+    found = [json.loads(line) for line in record.read_text().splitlines()]
+    assert seen["watching"] and found[0]["event"] == "start" and found[-1]["event"] == "stop"
+    assert not any(thread.name == "stalls" for thread in threading.enumerate())
+    reloads = [line for line in found if line["event"] == "reload"]
+    first, outside = reloads[0], [line for line in reloads if line["why"] == "_changed_outside"]
+    assert first["quiet"] is False and first["added"] == first["notes"] > 0  # the first read: every note is new
+    # One line, or two when the poll read the folder between the write and the unlink.
+    assert outside and all(line["quiet"] is True for line in outside)
+    assert [sum(line[key] for line in outside) for key in ("added", "removed", "changed")] == [1, 1, 0]
+    line = outside[-1]
+    assert list(line["phases"]) == ["stamp", "notes", "graph", "tree", "map", "rest"]
+    assert sum(line["phases"].values()) <= line["ms"] + 6 and line["notes"] == first["notes"]
+    assert all(line["version"] == found[0]["version"] and line["time"] for line in found)
+    assert "vault" not in record.read_text() and "New" not in record.read_text()  # code's names only
+
+
 def test_list_follows_changes_made_outside_palace(env, monkeypatch):
     monkeypatch.setattr(hill.app, "POLL_SECONDS", 0.05)
     vault = env.root / "vault"
@@ -977,6 +1148,187 @@ def test_list_follows_changes_made_outside_palace(env, monkeypatch):
     # In the map, it stays open.
     result = drive("m", touch, _outside)
     assert result["in_map"] and "Other" in result["titles"]
+
+
+def test_a_folder_that_comes_from_outside_arrives_closed(env, monkeypatch):
+    """work/181 (Pierre, 2026-12-02): a change made outside moves one line
+    of the list, not a folder's worth; a folder the list already had stays
+    as it was."""
+    monkeypatch.setattr(hill.app, "POLL_SECONDS", 0.05)
+    vault = env.root / "vault"
+
+    def add(app):
+        (vault / "ideas" / "deep").mkdir(parents=True)
+        (vault / "ideas" / "New.md").write_text("new")
+        (vault / "ideas" / "deep" / "Deeper.md").write_text("deeper")
+        (vault / "projects" / "More.md").write_text("more")
+
+    result = drive(add, _outside)
+    labels = [label.strip() for _depth, label in result["visible"]]
+    assert "☐ ideas/" in labels  # its line is there
+    assert not any(label.startswith(("New", "Deeper", "deep/")) for label in labels)  # closed
+    assert any(label.startswith("More") for label in labels)  # projects/ was open and stays open
+    assert sorted(result["titles"]) == ["Deeper", "More", "New", "Projects", "Root", "garden"]  # all in the list
+    assert result["current"] == "garden"
+
+
+def test_a_folder_that_went_and_came_back_stays_as_it_was(env, monkeypatch):
+    """work/181: git takes a folder's only note away and writes it again;
+    the folder is not new for that, so it doesn't close under the cursor."""
+    monkeypatch.setattr(hill.app, "POLL_SECONDS", 0.05)
+    vault = env.root / "vault"
+    only = vault / "projects" / "deep" / "Only.md"
+    only.parent.mkdir()
+    only.write_text("the folder's only note")
+
+    def gone(app):
+        only.unlink()
+
+    def back(app):
+        only.write_text("the folder's only note")
+
+    def lines(result):
+        return [label.strip() for _depth, label in result["visible"]]
+
+    assert "Only" in lines(drive())  # open at the start, as every folder is
+    assert "Only" not in lines(drive(gone, _outside))
+    only.write_text("the folder's only note")
+    assert "Only" in lines(drive(gone, _outside, back, _outside))  # back, and open as it was
+
+
+def test_the_record_says_how_long_you_had_been_still_at_a_reload_and_which_inputs_waited(env, monkeypatch, state_home):
+    """work/181, the before of holding changes back while you move: each
+    reload line says how long before it your last key, click or wheel notch
+    was (`idle`), and an input palace got to late is a line of its own
+    (`late`), so the record says whether your hands wait, for how long and
+    beside what."""
+    monkeypatch.setattr(hill.app, "POLL_SECONDS", 0.05)
+    vault = env.root / "vault"
+
+    def add(name):
+        return lambda app: (vault / name).write_text("new")
+
+    async def late_key(app):  # a key the terminal made 400 ms before palace got to it
+        key = events.Key("down", None)
+        key.time -= 0.4
+        await app.on_event(key)
+
+    drive(add("One.md"), _outside, "down", add("Two.md"), _outside, late_key)
+    found = [json.loads(line) for line in (state_home / "stalls.jsonl").read_text().splitlines()]
+    outside = [line for line in found if line["event"] == "reload" and line["why"] == "_changed_outside"]
+    assert outside[0]["idle"] is None  # no hand yet
+    assert 0 <= outside[-1]["idle"] < 2000  # the key just before
+    late = [line for line in found if line["event"] == "late"]
+    assert [line["kind"] for line in late] == ["key"] and 400 <= late[0]["ms"] < 1000  # not the key pressed in time
+    assert set(late[0]) == {"time", "event", "version", "ms", "kind"}  # which key is nobody's business
+
+
+def test_a_click_and_a_wheel_notch_from_the_terminal_move_when_your_hand_last_was(env):
+    """Keys are about 3% of palace's use: the hand is mostly the wheel and a
+    click, which reach palace as the terminal's own events."""
+    seen = []
+
+    def look(app):
+        seen.append(app.hand_at)
+
+    def from_terminal(kind, button=0):  # as the driver hands an event to the app (the pilot's go to the screen)
+        async def act(app, pilot):
+            app.post_message(kind(widget=None, x=2, y=2, delta_x=0, delta_y=0, button=button, shift=False, meta=False,
+                                  ctrl=False))
+            await pilot.pause()
+        return act
+
+    move = from_terminal(events.MouseMove)
+    click = from_terminal(events.MouseDown, button=1)
+    notch = from_terminal(events.MouseScrollDown)
+
+    drive(look, move, look, click, look, notch, look)
+    assert seen[0] is None and seen[1] is None  # a move of the mouse is no hand
+    assert seen[1] is None and seen[2] is not None and seen[3] > seen[2]
+
+
+def test_a_key_a_click_and_a_wheel_notch_are_your_hand_a_move_of_the_mouse_is_not():
+    mouse = dict(widget=None, x=1, y=1, delta_x=0, delta_y=0, button=1, shift=False, meta=False, ctrl=False)
+    assert hill.app.hand(events.Key("j", "j")) == "key"
+    assert hill.app.hand(events.MouseDown(**mouse)) == "click"
+    assert hill.app.hand(events.MouseScrollDown(**mouse)) == hill.app.hand(events.MouseScrollUp(**mouse)) == "wheel"
+    assert hill.app.hand(events.MouseMove(**mouse)) is None and hill.app.hand(events.MouseUp(**mouse)) is None
+    assert hill.app.hand(events.Resize(Size(80, 24), Size(80, 24))) is None
+
+
+def test_an_outside_change_reads_only_the_note_that_changed(env, monkeypatch):
+    """work/181: each reload re-read every note, 4 seconds of a stopped
+    screen at 3,500 notes; mdvault now keeps the notes it read."""
+    import mdvault
+    monkeypatch.setattr(hill.app, "POLL_SECONDS", 0.05)
+    vault = env.root / "vault"
+    parsed, real = [], mdvault.parse
+    monkeypatch.setattr(mdvault, "parse", lambda text: parsed.append(text) or real(text))
+    root = (vault / "Root.md").read_text()
+
+    def settle(app):
+        app.vault._fresh_ns = 0  # the fixture's notes were written just now: count them as settled
+        app.screen.reload(quiet=True)
+        parsed.clear()
+
+    def change(app):
+        (vault / "Other.md").write_text("other, from outside")
+
+    result = drive(settle, change, _outside)
+    assert "Other" in result["titles"]
+    assert "other, from outside" in parsed and root not in parsed
+
+
+def test_an_outside_change_follows_no_notes_links_again(env, strip, monkeypatch):
+    """work/181, the after: with a session on a project, each reload
+    followed every note's links again, several times over (the list's
+    marks, the session's line in the Overview, the notes in sight): 15,000
+    lookups a reload at 3,500 notes, a stat per folder on the way each.
+    Where a path leads is kept while the vault's shape stays."""
+    monkeypatch.setattr(hill.app, "POLL_SECONDS", 0.05)
+    vault = env.root / "vault"
+    (vault / "projects" / "README.md").write_text("Where they are.\n")
+    followed, realpath = [], os.path.realpath
+
+    def counting(path, **options):
+        followed.append(str(path))
+        return realpath(path, **options)
+
+    def settle(app):
+        app.vault._fresh_ns = 0  # the fixture's notes were written just now: count them as settled
+        app.screen.reload(quiet=True)
+        monkeypatch.setattr(os.path, "realpath", counting)
+
+    def save(app):  # as an editor or git saves: a new file, under the note's name
+        (vault / "Root.md.saving").write_text("Start here, again.\n")
+        os.replace(vault / "Root.md.saving", vault / "Root.md")
+
+    seen = {}
+
+    def look(app):
+        seen["notes"] = sorted({Path(path).name for path in followed if path.endswith(".md")})
+
+    result = drive(sessions({str(vault / "projects"): "idle"}, session="s1", started=time.time()), settle, save, _outside,
+                   look)
+    assert "Root" in result["titles"]
+    assert seen["notes"] == []
+
+
+def test_a_note_that_is_a_link_is_followed_again_once_it_points_elsewhere(env, monkeypatch):
+    monkeypatch.setattr(hill.app, "POLL_SECONDS", 0.05)
+    vault = env.root / "vault"
+    (vault / "Linked.md").symlink_to(vault / "Root.md")
+    seen = []
+
+    def look(app):
+        seen.append(app.screen.real(vault / "Linked.md"))
+
+    def elsewhere(app):
+        (vault / "Linked.md").unlink()
+        (vault / "Linked.md").symlink_to(vault / "Projects.md")
+
+    drive(look, elsewhere, _outside, look)
+    assert seen == [(vault / "Root.md").resolve(), (vault / "Projects.md").resolve()]
 
 
 def test_preview_shows_body_and_backlinks(env):
@@ -1125,9 +1477,13 @@ CONTRACT = {  # as ~/projects/scan writes it (desk work/190)
 
 
 def test_the_previews_heading_shows_what_the_item_hands_a_run():
-    # Under the next step: the four parts with their marks, then why for
-    # each part that isn't ✓, in the scan's words (work/132).
-    text = heading({"title": "Plan it", "next": "Write the plan.", "contract": CONTRACT})
+    # Under the next step: the four parts with their marks, then, for an
+    # item the runner is meant to take (contract_why), why for each part
+    # that isn't ✓, in the scan's words (work/132, 183).
+    bare = heading({"title": "Plan it", "next": "Write the plan.", "contract": CONTRACT}).plain
+    assert bare.endswith("\nnext  Write the plan. \ncontract trigger ✗  prompt ?  check ✓  stop ✗")
+    assert "waiting: no wait" not in bare
+    text = heading({"title": "Plan it", "next": "Write the plan.", "contract": CONTRACT, "contract_why": True})
     assert "\nnext  Write the plan. \ncontract trigger ✗  prompt ?  check ✓  stop ✗\n" \
            "         trigger  waiting: no wait the scan can read\n" \
            "         prompt   no reach: what next: needs is in its prose\n" \
@@ -1141,7 +1497,8 @@ def test_the_previews_heading_shows_what_the_item_hands_a_run():
     # No contract (a note, a done item, a scan from before work/190): no line.
     assert "contract" not in heading({"title": "Done"}).plain
     # A part the scan leaves out, or a why too long for the line, still makes a line.
-    odd = heading({"title": "Odd", "contract": {"trigger": {"mark": "✗", "why": "x" * 200}, "missing": ["trigger"]}})
+    odd = heading({"title": "Odd", "contract": {"trigger": {"mark": "✗", "why": "x" * 200}, "missing": ["trigger"]},
+                   "contract_why": True})
     assert "\ncontract trigger ✗\n         trigger  " in odd.plain and odd.plain.endswith("…")
 
 
@@ -1150,10 +1507,14 @@ def test_palace_sends_the_scans_contract_of_an_open_item_to_the_preview(env, str
     work.mkdir()
     (work / "001-open.md").write_text("---\nstatus: waiting\nnext: Wait.\n---\n")
     (work / "002-closed.md").write_text("---\nstatus: done\n---\n")
+    # Items the runner is meant to take (work/183): a go:, a loop:, running.
+    (work / "003-go.md").write_text("---\nstatus: ready\ngo: 2026-12-04\nnext: Go.\n---\n")
+    (work / "004-loop.md").write_text("---\nstatus: waiting\nloop: daily\nnext: Loop.\n---\n")
+    (work / "005-running.md").write_text("---\nstatus: running\nnext: Run.\n---\n")
     work_scan.parent.mkdir()
     work_scan.write_text(json.dumps({"items": [
-        {"path": "projects/work/001-open.md", "contract": CONTRACT},
-        {"path": "projects/work/002-closed.md", "contract": CONTRACT},  # a scan from before it closed
+        {"path": f"projects/work/{name}.md", "contract": CONTRACT}  # 002: a scan from before it closed
+        for name in ("001-open", "002-closed", "003-go", "004-loop", "005-running")
     ]}))
     seen = {}
 
@@ -1163,10 +1524,15 @@ def test_palace_sends_the_scans_contract_of_an_open_item_to_the_preview(env, str
         seen["open"] = info["projects/work/001-open.md"].get("contract")
         seen["closed"] = info["projects/work/002-closed.md"].get("contract")
         seen["heading"] = heading(info["projects/work/001-open.md"]).plain
+        seen["why"] = {name: info[f"projects/work/{name}.md"].get("contract_why")
+                       for name in ("001-open", "003-go", "004-loop", "005-running")}
+        seen["running"] = heading(info["projects/work/005-running.md"]).plain
 
     drive(look)
     assert seen["open"] == CONTRACT and seen["closed"] is None
-    assert "\ncontract trigger ✗  prompt ?  check ✓  stop ✗\n" in seen["heading"]
+    assert seen["heading"].endswith("\ncontract trigger ✗  prompt ?  check ✓  stop ✗")
+    assert seen["why"] == {"001-open": None, "003-go": True, "004-loop": True, "005-running": True}
+    assert "\ncontract trigger ✗  prompt ?  check ✓  stop ✗\n         trigger  waiting" in seen["running"]
 
 
 def test_words_a_click_acts_on_sit_on_a_chip_in_palace(env, strip):
@@ -3366,8 +3732,9 @@ def test_pause_writes_back_parks_syncs_and_the_next_start_shows_them(env, strip,
     assert [line["id"] for line in groups["your go"]] == [":go all", "projects/work/001-doing.md"]
     lines = groups["sessions"] + groups["your go"][1:]
     assert all(line["text"][0] == [hill.app.PAUSED, "bold dim"] for line in lines) and len(lines) == 3
-    doing = groups["your go"][1]["help"]
-    assert doing.startswith("Its session is parked: selecting it carries it on. Parked by :pause ")
+    doing = _help_of(groups["your go"][1])
+    assert doing.startswith("Its session is parked.\nSelecting it carries it on.\nParked by :pause ")
+    assert "\nIts item wasn't committed after it, so look at it first." in doing  # a row of its own
     assert "wasn't committed after it" in doing
     # A session running there again takes its place.
     drive(lambda app: p.state("001-doing", "idle", "%1") or app.check_claude())
@@ -3534,8 +3901,8 @@ def test_a_session_you_end_on_an_item_with_a_next_step_is_parked(env, strip, mon
     assert record[key("001-exits")]["exited"] is True and record[key("001-exits")]["session"] == "s-001-exits"
     assert record[key("001-exits")]["written"] is False  # asked after its last commit (none here)
     lines = _items([params for m, params in strip.sent if m == "overview"][-1]["lines"])
-    help = next(line["help"] for line in lines if line["id"] == "projects/work/001-exits.md")
-    assert help.startswith("Its session is parked: selecting it carries it on. You ended it ")
+    help = next(_help_of(line) for line in lines if line["id"] == "projects/work/001-exits.md")
+    assert help.startswith("Its session is parked.\nSelecting it carries it on.\nYou ended it ")
     assert "wasn't committed after it" in help and help.endswith("Next: carry on")
     # Run again, it takes its place; ended again, it's parked again.
     def again(app):
@@ -3730,7 +4097,7 @@ def test_a_parked_sessions_item_committed_since_says_so(env, strip, monkeypatch)
         await _workers_done(app)
         app.check_claude()
         lines = notes.overview()["lines"]
-        seen["help"] = {line["id"].rsplit("/", 1)[-1]: line["help"] for line in lines if "id" in line}
+        seen["help"] = {line["id"].rsplit("/", 1)[-1]: _help_of(line) for line in lines if "id" in line}
         seen["record"] = {Path(k).stem: entry.get("written") for k, entry in claude.read_record().items()}
 
     drive(poll)
@@ -3766,10 +4133,10 @@ def test_restart_all_parks_the_idle_sessions_and_the_busy_ones_come_back_cut_off
     strip.sent.clear()
     drive(lambda app: app.check_claude())
     lines = _items([params for m, params in strip.sent if m == "overview"][-1]["lines"])
-    marks = {line["id"]: (line["text"][0], line["help"]) for line in lines}
+    marks = {line["id"]: (line["text"][0], _help_of(line)) for line in lines}
     mark, help = marks["projects/work/001-idle.md"]
     assert mark == [hill.app.PAUSED, "bold dim"]
-    assert help.startswith("Its session is parked: selecting it carries it on. Parked by :restart all ")
+    assert help.startswith("Its session is parked.\nSelecting it carries it on.\nParked by :restart all ")
     assert "wasn't committed after it" in help
     mark, help = marks["projects/work/002-busy.md"]
     assert mark == [hill.app.CUT, "bold dim"] and "checks what its turn left" in help
@@ -3811,8 +4178,8 @@ def test_the_next_start_after_a_crash_shows_the_sessions_it_cut_off(env, strip, 
     assert ids[:4] == ["projects/work/004-runs.md", "projects/work/001-busy.md", "projects/work/002-idle.md",
                        "projects/work/003-parked.md"]
     assert lines[1]["text"][0] == [hill.app.CUT, "bold dim"] and lines[3]["text"][0] == [hill.app.PAUSED, "bold dim"]
-    busy, idle = lines[1]["help"], lines[2]["help"]
-    assert busy.startswith("A crash or hill-ops's end cut its session off: selecting it carries it on. Cut off answering")
+    busy, idle = _help_of(lines[1]), _help_of(lines[2])
+    assert busy.startswith("A crash or hill-ops's end cut its session off.\nSelecting it carries it on.\nCut off answering")
     assert "checks what its turn left" in busy and "checks what" not in idle
     # Once a session runs there again, it takes its place, and its pane's
     # command line stays as it was: hill-ops would start a changed one again,
@@ -4198,8 +4565,8 @@ def test_a_cut_off_session_whose_old_program_still_runs_says_so(env, strip, monk
         old.kill()
         old.wait()
     lines = {line["id"]: line for line in _items([params for m, params in strip.sent if m == "overview"][-1]["lines"])}
-    busy, idle = lines["projects/work/001-busy.md"]["help"], lines["projects/work/002-idle.md"]["help"]
-    assert f"its old program still runs (pid {old.pid}), out of hill-ops's reach: selecting it offers to stop" in busy
+    busy, idle = _help_of(lines["projects/work/001-busy.md"]), _help_of(lines["projects/work/002-idle.md"])
+    assert f"\nIts old program still runs (pid {old.pid}), out of hill-ops's reach: selecting it offers to stop" in busy
     assert "still runs" not in idle
 
 
@@ -4309,7 +4676,7 @@ def test_the_overview_says_go_and_a_pick_of_it_shows_its_session_and_keeps_the_f
     drive(pane_on(work, "005-go"), pick)
     said = overview_said(strip)
     assert said["005-go"][0].endswith("005-go go")
-    assert said["005-go"][1].startswith("Waits for your go. Next: the next step")
+    assert said["005-go"][1].startswith("Waits for your go.\nNext: the next step")
     assert said["004-loop"][0].endswith("004-loop loop⏳")  # a loop's `ready` is the machine's
     assert seen["claude"][0] == str(work / "005-go.md")  # its session is shown at once
     # The focus stays where it was, so a second Ret lands nowhere that starts Claude (work/163).
@@ -4346,7 +4713,7 @@ def test_a_live_session_takes_the_place_of_the_turns_mark(env, strip, work_scan,
 
 def overview_said(strip):
     overview = [p for m, p in strip.sent if m == "overview"][-1]
-    return {line["id"].split("/")[-1][:-3]: ("".join(span[0] for span in line["text"]), line["help"])
+    return {line["id"].split("/")[-1][:-3]: ("".join(span[0] for span in line["text"]), _help_of(line))
             for line in overview["lines"] if not line.get("separator") and line.get("id")}
 
 
@@ -4358,13 +4725,13 @@ def test_the_overview_says_why_it_is_your_turn_and_whose_it_is_otherwise(env, st
     drive()
     said = overview_said(strip)
     assert said["001-yours"][0].endswith("001-yours due⏳")
-    assert said["001-yours"][1].startswith("Your turn. loop.jsonl 1/1. Next: the next step")
-    assert said["006-disarmed"][1].startswith("Your turn. qc disarmed (inactive). Next:")
+    assert said["001-yours"][1].startswith("Your turn.\nloop.jsonl 1/1.\nNext: the next step")
+    assert said["006-disarmed"][1].startswith("Your turn.\nqc disarmed (inactive).\nNext:")
     assert said["002-runner"][0].endswith("002-runner run⏳")
-    assert said["002-runner"][1].startswith("A machine takes it next. running, due, at its next pass. Next:")
+    assert said["002-runner"][1].startswith("A machine takes it next.\nrunning, due, at its next pass.\nNext:")
     assert said["003-checks"][0].endswith("003-checks check⏳")
     assert said["004-loop"][0].endswith("004-loop loop⏳")
-    assert said["004-loop"][1].startswith("A machine takes it next. the loop takes it, next firing of qc. Next:")
+    assert said["004-loop"][1].startswith("A machine takes it next.\nthe loop takes it, next firing of qc.\nNext:")
     assert "server" in said["013-mac"][1]
     # A go set for a later day waits on that day, below the rule.
     assert said["011-later"][0].endswith("011-later ⌛11-20")
@@ -4500,6 +4867,12 @@ def _plain(line):
     return line if line.get("separator") else "".join(span[0] for span in line["text"])
 
 
+def _help_of(line):
+    """A line's help as plain text, its parts a line break apart: palace sends it as spans (work/185)."""
+    help = line["help"]
+    return help if isinstance(help, str) else "".join(span[0] for span in help)
+
+
 async def _settle(app, pilot):
     await app.workers.wait_for_complete()
     await pilot.pause()
@@ -4519,7 +4892,7 @@ def test_the_overview_groups_your_goes_this_machines_first(env, strip, work_scan
         " ▶ projects 002 002-server-go go on server",
     ]
     assert all(style == "dim" for _, style in lines[5]["text"])
-    assert lines[5]["help"].startswith("Homed on server. ")
+    assert _help_of(lines[5]).startswith("Homed on server.\n")
     assert any(style != "dim" for _, style in lines[3]["text"])  # this machine's: as ever
 
 
@@ -4541,7 +4914,12 @@ def test_a_line_under_the_top_line_sums_up_your_goes_as_the_overviews_heading(en
     assert seen["go-line"] == (said, True)
     heading = _items([p for m, p in strip.sent if m == "overview"][-1]["lines"])[0]
     assert heading["id"] == ":go all" and _plain(heading) == said
-    assert ":go all" in heading["help"]
+    assert ":go all" in _help_of(heading)
+    # In parts, a row each (work/185): what the lines are, then what a pick does.
+    assert _help_of(heading).split("\n") == [
+        "The items waiting on your go, here and on the other machine, and the sessions parked here on items doing.",
+        "Picking this line runs :go all, which asks first."]
+    assert heading["help"][-1] == ["Picking this line runs :go all, which asks first.", "bold"]  # what a pick does
 
 
 def test_the_go_line_counts_an_item_whose_idle_session_waits_on_your_go(env, strip, work_scan, scripts, monkeypatch):
@@ -4598,15 +4976,27 @@ def test_the_headings_help_names_go_all_only_when_it_would_give_one(env, strip, 
     _go_vault(env, work_scan, monkeypatch, "pc")
     drive()
     heading = _items([p for m, p in strip.sent if m == "overview"][-1]["lines"])[0]
-    assert heading["id"] == ":go all" and ":go all" not in heading["help"]
+    assert heading["id"] == ":go all" and ":go all" not in _help_of(heading)
 
 
 def _pane(monkeypatch):
     """Claude's pane beside palace, recording the sessions a go starts
-    rather than start them."""
+    rather than start them. The sessions a test fakes (app.sessions) stay
+    through check_claude's tick, which reads none from the hooks' files here:
+    a tick between two steps undid them on a slow run (work/177)."""
     starts = []
     monkeypatch.setattr(PalaceApp, "show_claude", lambda self, key, cwd: None)
     monkeypatch.setattr(PalaceApp, "work_in", lambda self, key, tries, go=True: starts.append(Path(key).name))
+    check, read = PalaceApp.check_claude, hill.app.read_states
+
+    def keep_faked(self):
+        faked = dict(self.sessions)
+        with monkeypatch.context() as m:  # what the hooks would have written for them
+            m.setattr(hill.app, "read_states", lambda: {**read(), **{key: {"state": state, "cwd": key}
+                                                                     for key, state in faked.items()}})
+            check(self)
+
+    monkeypatch.setattr(PalaceApp, "check_claude", keep_faked)
     with_pane = lambda app: setattr(app, "sides", app.sides or object())
     return starts, with_pane
 
@@ -4758,7 +5148,9 @@ def test_the_goes_sessions_start_one_at_a_time_and_at_most_goes_at_once(env, str
 
     drive(with_pane, command("go projects 005"), command("go projects 006"), command("go projects 001"), _settle,
           snap("first"), answer_first_two, _settle, snap("second"),
-          answer_first_two, _settle, snap("capped"), first_idles, _settle, snap("third"))
+          answer_first_two, _settle, snap("capped"),
+          lambda app: app.check_claude(),  # its 1 s tick, which a slow run let in here (work/177)
+          first_idles, _settle, snap("third"))
     assert seen["first"] == ["005-e.md"]  # the next waits for it to answer
     assert seen["second"] == ["005-e.md", "006-f.md"]
     assert seen["capped"] == seen["second"]  # two answer: Palace → Goes at once (2)
@@ -4833,7 +5225,7 @@ def test_the_parked_sessions_go_all_resumes_join_your_go(env, strip, work_scan, 
     go_ids = [line.get("id", "").rsplit("/", 1)[-1] for line in groups["your go"]]
     assert go_ids[-3:] == ["010-parked.md", "011-unwritten.md", "015-moved.md"]  # after the goes
     assert all(_plain(line).startswith(hill.app.PAUSED) for line in groups["your go"][-3:])  # their dim =
-    assert "wasn't committed after it" in groups["your go"][-2]["help"]  # 011, flagged as before
+    assert "wasn't committed after it" in _help_of(groups["your go"][-2])  # 011, flagged as before
     session_ids = {line.get("id", "").rsplit("/", 1)[-1] for line in groups["sessions"]}
     assert {"012-asking.md", "013-decide.md", "014-cut.md"} <= session_ids  # still in the parked tier
     assert not {"010-parked.md", "011-unwritten.md", "015-moved.md"} & session_ids
@@ -5228,7 +5620,16 @@ def test_the_group_shows_at_most_eight_lines(env, strip, work_scan, state_home, 
     drive()
     assert len(_replica_lines(strip)) == 1 + 8
     heading = _items([p for m, p in strip.sent if m == "overview"][-1]["lines"])[0]
-    assert heading["id"] == ":replica" and "… 3 more" in heading["help"]
+    assert heading["id"] == ":replica" and "… 3 more" in _help_of(heading)
+    # In parts (work/185): what the lines are, what a pick does, then how many more.
+    parts = _help_of(heading).split("\n")
+    assert parts[0].startswith("replica's wake reports since you last read one: ") and parts[0].endswith("stuck repos.")
+    assert parts[1:] == ["Picking this line marks them read; picking one below selects its item and dims it.", "… 3 more."]
+    row = _items([p for m, p in strip.sent if m == "overview"][-1]["lines"])[1]
+    assert _help_of(row).split("\n") == [
+        "From replica's report r-20261114T110000Z: r0.",
+        "Picking this line selects it; the heading marks the reports read.", "fetch failed"]
+    assert ["r0", "bold"] in row["help"]  # the row's item, bold (work/185)
 
 
 def test_picking_the_heading_marks_the_reports_read(env, strip, work_scan, state_home, scripts, monkeypatch):
@@ -5254,15 +5655,30 @@ def test_picking_the_heading_marks_the_reports_read(env, strip, work_scan, state
     assert _replica_lines(strip) == []
 
 
-def test_picking_a_row_marks_them_read_and_selects_its_item(env, strip, work_scan, state_home, scripts, monkeypatch):
+def _dim(strip, id):
+    """Whether the Overview's line `id` is drawn all dim (work/171)."""
+    line = next(line for line in [p for m, p in strip.sent if m == "overview"][-1]["lines"] if line.get("id") == id)
+    return all(span[1] == "dim" for span in line["text"])
+
+
+def test_picking_a_row_selects_its_item_and_dims_it_and_the_group_stays(env, strip, work_scan, state_home, scripts,
+                                                                        monkeypatch):
+    """work/171: a row's pick only selects; the group stays up with the row
+    dim, and only the heading reads it. The read row is written as before:
+    replica's harvest reads it as the rows shown (its `rows`)."""
     _replica(env, work_scan, state_home, NEW)
     monkeypatch.setattr(hill.app, "this_host", lambda: "mac")
     result = drive(lambda app: strip.handlers["overview.pick"]({"id": "replica:2"}))
     assert result["current"] == "003-done"
+    assert [id for id, _ in _replica_lines(strip)] == [":replica"] + [f"replica:{n}" for n in range(4)]
+    assert _dim(strip, "replica:2") and not _dim(strip, "replica:1")
+    assert json.loads((state_home / "replica.json").read_text()) == {"read": "r-20261114T090000Z"}
     rows = [json.loads(line) for line in (env.root / "vault" / "goes" / "mac.jsonl").read_text().splitlines()]
     assert rows == [{"at": rows[0]["at"], "kind": "report-read", "report": NEW["id"], "how": "row",
                      "rows": ["items:projects/work/001-ask.md", "dead:projects/work/002-ready.md",
                               "done:projects/work/003-done.md", "stuck:garden"]}]
+    assert ("pick_replica_row", "click", "Overview") in used(strip)
+    assert ("read_replica_report", "click", "Overview") not in used(strip)
 
 
 def test_a_read_over_a_backlog_names_only_the_rows_drawn(env, strip, work_scan, state_home, scripts, monkeypatch):
@@ -5351,7 +5767,7 @@ def test_the_newest_unread_digest_is_its_own_group_under_the_reports(env, strip,
         ("digest:4", " ⏳ projects 002 an open Decide"),
     ]  # handoff is counted, never a row: its items are in another list already
     help = [p for m, p in strip.sent if m == "overview"][-1]["lines"]
-    help = next(line["help"] for line in help if line.get("id") == ":replica-digest")
+    help = next(_help_of(line) for line in help if line.get("id") == ":replica-digest")
     assert "prompt? 4" in help and "trigger✗ prompt? 2" in help
 
 
@@ -5379,14 +5795,16 @@ def test_picking_the_digest_marks_only_it_read(env, strip, work_scan, state_home
     assert _digest_lines(strip) == [] and _replica_lines(strip)[0][0] == ":replica"
 
 
-def test_picking_a_digest_row_marks_it_read_and_selects_its_item(env, strip, work_scan, state_home, scripts, monkeypatch):
+def test_picking_a_digest_row_selects_its_item_and_the_digest_stays(env, strip, work_scan, state_home, scripts,
+                                                                     monkeypatch):
     _replica(env, work_scan, state_home, DIGEST)
     monkeypatch.setattr(hill.app, "this_host", lambda: "mac")
     result = drive(lambda app: strip.handlers["overview.pick"]({"id": "digest:1"}))
     assert result["current"] == "003-done"
     rows = [json.loads(line) for line in (env.root / "vault" / "goes" / "mac.jsonl").read_text().splitlines()]
     assert [(row["report"], row["how"]) for row in rows] == [(DIGEST["id"], "row")]
-    assert _digest_lines(strip) == []
+    assert _digest_lines(strip)[0][0] == ":replica-digest" and _dim(strip, "digest:1")
+    assert "digest" not in json.loads((state_home / "replica.json").read_text())
 
 
 def test_reading_the_reports_leaves_the_digest_unread(env, strip, work_scan, state_home, scripts, monkeypatch):
@@ -5424,7 +5842,15 @@ def test_the_digest_draws_three_of_each_list(env, strip, work_scan, state_home, 
     assert [id for id, _ in digest[1:]] == [f"digest:{n}" for n in range(20)]
     heading = next(line for line in [p for m, p in strip.sent if m == "overview"][-1]["lines"]
                    if line.get("id") == ":replica-digest")
-    assert "… 64 more." in heading["help"]  # 74 list lines and 10 next, 20 drawn; handoff never a row
+    assert "… 64 more." in _help_of(heading)  # 74 list lines and 10 next, 20 drawn; handoff never a row
+    # In parts (work/185): the pick's words come second, before the long run on handoff's counts.
+    parts = _help_of(heading).split("\n")
+    assert parts[0].startswith("replica's digest, the standing view: ") and parts[0].endswith("and what's your turn.")
+    assert parts[1] == "Picking this line marks it read; picking one below selects its item and dims it."
+    assert parts[2].startswith("handoff counts the items ") and parts[-1] == "… 64 more."
+    row = next(line for line in [p for m, p in strip.sent if m == "overview"][-1]["lines"] if line.get("id") == "digest:0")
+    assert _help_of(row).split("\n")[1] == "Picking this line selects it; the heading marks the digest read."
+    assert _help_of(row).split("\n")[0].startswith("From replica's digest ") and _help_of(row).split("\n")[0].endswith(".")
     drive(lambda app: strip.handlers["overview.pick"]({"id": ":replica-digest"}))
     rows = [json.loads(line) for line in (env.root / "vault" / "goes" / "mac.jsonl").read_text().splitlines()]
     # ids by place: pierre 0-32, read 33-36, diminishing 37-52, hands 53-61, stalled 62-73
@@ -5443,7 +5869,7 @@ def test_a_short_list_leaves_its_share_unused(env, strip, work_scan, state_home,
         [" ⏸ projects 001 the one stalled"] + [f" ⏳ projects 002 pierre {n}" for n in range(3)])
     heading = next(line for line in [p for m, p in strip.sent if m == "overview"][-1]["lines"]
                    if line.get("id") == ":replica-digest")
-    assert "… 8 more." in heading["help"]
+    assert "… 8 more." in _help_of(heading)
 
 
 def test_next_rows_have_their_own_share_past_the_lists(env, strip, work_scan, state_home, scripts):
@@ -5460,7 +5886,7 @@ def test_next_rows_have_their_own_share_past_the_lists(env, strip, work_scan, st
     assert lines[0][1].endswith(": pierre 11 · next 10")
     heading = next(line for line in [p for m, p in strip.sent if m == "overview"][-1]["lines"]
                    if line.get("id") == ":replica-digest")
-    assert "… 10 more" in heading["help"]
+    assert "… 10 more" in _help_of(heading)
 
 
 def test_a_digest_read_names_its_drawn_lines_and_next_projects(env, strip, work_scan, state_home, scripts, monkeypatch):
@@ -5490,7 +5916,7 @@ RESETS = [
 
 
 def _digest_help(strip, id):
-    return next(line["help"] for line in [p for m, p in strip.sent if m == "overview"][-1]["lines"]
+    return next(_help_of(line) for line in [p for m, p in strip.sent if m == "overview"][-1]["lines"]
                 if line.get("id") == id)
 
 
@@ -5512,6 +5938,8 @@ def test_a_digests_reset_rows_come_first_under_its_heading(env, strip, work_scan
             "of 2026-11-27T08:46:37Z, it gives back ~41 points of the week; planned for 2026-11-27T06:00Z; "
             "then `budget.py log-reset fable`.") in _digest_help(strip, "digest:reset:0")
     assert _digest_help(strip, "digest:reset:0").startswith("PRESS the fable reset now")  # the how first
+    assert _digest_help(strip, "digest:reset:0").split("\n")[1:] == [  # then, on a row of its own (work/185)
+        "From replica's digest r-20261114T110000Z-d; picking this line dims it, and the heading marks the digest read."]
     assert "BEHIND: Fable is the pick until it catches up" in _digest_help(strip, "digest:reset:1")
     assert ("the weekly reset (1 held) expires 2026-12-10T22:00:00Z, in 13 d: unused, it is lost. Press it on "
             "claude.ai/settings/usage") in _digest_help(strip, "digest:reset:2")
@@ -5539,20 +5967,82 @@ def test_a_bad_reset_row_is_skipped(env, strip, work_scan, state_home, scripts):
         " ↻ reset weekly (1 held) expires 2026-12-10, in 13 d: unused, it is lost · pool 36%"]
 
 
-def test_picking_a_reset_row_marks_the_digest_read_and_selects_nothing(env, strip, work_scan, state_home, scripts,
-                                                                     monkeypatch):
+def test_picking_a_reset_row_selects_nothing_and_the_digest_stays(env, strip, work_scan, state_home, scripts,
+                                                                   monkeypatch):
     """A reset row has no item; its read row names only the lines drawn,
-    never a reset row (replica 036: harvest would count it as not acted)."""
+    never a reset row (replica 036: harvest would count it as not acted).
+    The digest stays up, the row dim, so PRESS doesn't go on one pick (work/171)."""
     _replica(env, work_scan, state_home, dict(DIGEST, reset=RESETS))
     monkeypatch.setattr(hill.app, "this_host", lambda: "mac")
     before = drive()["current"]
     result = drive(lambda app: strip.handlers["overview.pick"]({"id": "digest:reset:0"}))
     assert result["current"] == before
-    assert json.loads((state_home / "replica.json").read_text())["digest"] == DIGEST["id"]
+    assert "digest" not in json.loads((state_home / "replica.json").read_text())
     rows = [json.loads(line) for line in (env.root / "vault" / "goes" / "mac.jsonl").read_text().splitlines()]
     assert [(row["report"], row["how"], row["rows"]) for row in rows] == [
         (DIGEST["id"], "row", [f"{DIGEST['id']}:{n}" for n in (4, 1, 3, 5, 0)])]
-    assert _digest_lines(strip) == []
+    assert _digest_lines(strip)[0][0] == ":replica-digest" and _dim(strip, "digest:reset:0")
+
+
+def test_replica_brings_back_the_last_reports_read_with_every_row(env, strip, work_scan, state_home, scripts,
+                                                                  monkeypatch):
+    """`:replica` shows the last change report and digest read, every row
+    (no cut at 8), headed *read*; its heading's pick puts them away and reads
+    nothing again (work/171)."""
+    many = _report("r-20261114T110000Z", stuck=[{"repo": f"r{n}", "note": "fetch failed"} for n in range(11)])
+    _replica(env, work_scan, state_home, many, DIGEST)
+    monkeypatch.setattr(hill.app, "this_host", lambda: "mac")
+    seen = {}
+
+    async def back(app, pilot):
+        strip.handlers["overview.pick"]({"id": ":replica"})
+        strip.handlers["overview.pick"]({"id": ":replica-digest"})
+        await _workers_done(app)  # the read marks are written off the screen
+        await pilot.pause()
+        seen["gone"] = (_replica_lines(strip), _digest_lines(strip))
+        strip.handlers["command"]({"line": "replica"})
+        await _workers_done(app)
+        await pilot.pause()
+        seen["back"] = (_replica_lines(strip), _digest_lines(strip))
+        reads = (env.root / "vault" / "goes" / "mac.jsonl").read_text()
+        strip.handlers["overview.pick"]({"id": ":replica"})
+        strip.handlers["overview.pick"]({"id": ":replica-digest"})
+        await pilot.pause()
+        seen["away"] = (_replica_lines(strip), _digest_lines(strip))
+        seen["reads again"] = (env.root / "vault" / "goes" / "mac.jsonl").read_text() != reads
+
+    drive(back)
+    assert seen["gone"] == ([], [])
+    lines, digest = seen["back"]
+    assert len(lines) == 1 + 11 and lines[0][0] == ":replica" and ", read: " in lines[0][1]
+    assert digest[0][0] == ":replica-digest" and ", read: " in digest[0][1]
+    assert seen["away"] == ([], []) and not seen["reads again"]
+
+
+def test_reading_a_newer_report_drops_what_replica_brought_back(env, strip, work_scan, state_home, scripts,
+                                                               monkeypatch):
+    """work/171: a newer report read while :replica's group is up leaves no
+    stale brought-back group to come back once the new one goes."""
+    _replica(env, work_scan, state_home, OLD, read=OLD["id"])
+    monkeypatch.setattr(hill.app, "this_host", lambda: "mac")
+    seen = {}
+
+    async def back(app, pilot):
+        strip.handlers["command"]({"line": "replica"})
+        await pilot.pause()
+        seen["back"] = _replica_lines(strip)[0][1]
+        folder = work_scan.parent / "replica"
+        (folder / "reports.jsonl").write_text(json.dumps(OLD) + "\n" + json.dumps(NEW) + "\n")
+        notes = app.get_screen_notes()
+        notes.replica = [NEW]  # as the next reload reads it: NEW unread
+        notes.read_replica_reports("heading")
+        await _workers_done(app)
+        await pilot.pause()
+        seen["after"] = _replica_lines(strip)
+
+    drive(back)
+    assert ", read:" in seen["back"]
+    assert seen["after"] == []
 
 
 # What the scan's `turn.act` and `turn.parked` say an item wants of you (work/130).
@@ -5632,9 +6122,9 @@ def test_the_overview_says_decide_and_veto_and_leaves_parked_out(env, strip, wor
     drive()
     said = overview_said(strip)
     assert said["020-decide"][0].endswith("020-decide decide 2❓")
-    assert said["020-decide"][1].startswith("Waits for your answer. an open Decide in Before waits for your answer")
+    assert said["020-decide"][1].startswith("Waits for your answer.\nan open Decide in Before waits for your answer")
     assert "veto" in said["021-veto"][0] and "❓" not in said["021-veto"][0]
-    assert said["021-veto"][1].startswith("Yours to rule or hold before its instant, else picked for you. auto-picks drop it")
+    assert said["021-veto"][1].startswith("Yours to rule or hold before its instant, else picked for you.\nauto-picks drop it")
     assert said["022-pick"][0].endswith("022-pick pick⏳")
     assert said["022-pick"][1].startswith("A machine takes it next.")
     assert "023-parked" not in said
@@ -6135,7 +6625,7 @@ def test_go_all_takes_only_the_ticked_projects_and_says_what_it_left(env, strip,
     assert strip.asked()[-1]["question"] == \
         "Give the go to 1 item in the ticked projects on mac? (2 more in the others) Ret yes, Esc no"
     heading = _items([p for m, p in strip.sent if m == "overview"][-1]["lines"])[0]
-    assert heading["id"] == ":go all" and "ticked" in heading["help"]
+    assert heading["id"] == ":go all" and "ticked" in _help_of(heading)
 
 
 def test_go_all_gives_only_the_ticked_projects_items(env, strip, work_scan, scripts, monkeypatch):
@@ -6158,7 +6648,7 @@ def test_go_all_with_nothing_in_the_ticked_projects_says_where_they_wait(env, st
                        "3 in the others (untick them all, or :go one)"
     assert not strip.asked()
     heading = _items([p for m, p in strip.sent if m == "overview"][-1]["lines"])[0]
-    assert "ticked" in heading["help"] and "Picking this line" not in heading["help"]
+    assert "ticked" in _help_of(heading) and "Picking this line" not in _help_of(heading)
 
 
 def test_a_project_in_the_zoom_for_its_session_unticked_takes_no_go(env, strip, work_scan, scripts, monkeypatch):
@@ -6324,3 +6814,453 @@ def test_a_change_to_hill_ops_waits_while_a_session_runs(env, strip, monkeypatch
     palace_too = lambda app: setattr(app, "pending", True)
     result = drive(away(), hill_ops_changed, palace_too, idle, check, check)
     assert not result["running"] and result["return_code"] == RESTART
+
+
+@pytest.mark.parametrize("case, said", [
+    ("none", "Claude's pane didn't start: its program never ran; select the item again, "
+             "or :restart all if it keeps happening"),
+    ("no pane", "Claude's pane didn't start: its program has no tmux pane; :restart all"),
+    ("hello", "Claude's pane didn't start: hill-ops's strip reconnected meanwhile; select the item again"),
+])
+def test_a_pane_that_didnt_start_says_why_and_what_to_do(env, strip, case, said):
+    """work_in gives up once the session's program hasn't said which pane it
+    runs in; the error names why, from what its entry holds and whether the
+    strip said hello meanwhile, and what to do (work/175). Its first words stay
+    the kind's, so the audit counts it as before."""
+    key = str(env.root / "vault" / "projects" / "garden.md")
+
+    async def wait(app, pilot):
+        await pilot.pause()
+        if case == "no pane":  # after mount, which forgets an entry whose program has gone
+            hill.claude._write_text(hill.claude.state_file(key), json.dumps({"key": key, "cwd": "/", "state": None}))
+        if case == "hello":
+            app.work_in(key, 1)  # one try left, after WORK_WAIT
+            app.said_hello()
+            await pilot.pause(hill.app.WORK_WAIT * 3)
+        else:
+            app.work_in(key, 0)
+        await pilot.pause()
+
+    drive(wait)
+    assert [p["what"] for m, p in strip.sent if m == "error"] == [said]
+
+
+def test_textual_lights_status_shades_read_on_every_background_they_are_drawn_on():
+    """work/170: in textual-light each status's shade reads at 4.5:1 on the
+    backgrounds its words are drawn on (the preview, the list, a focused pane,
+    a chip), and at 3:1 on the list's blurred cursor; on the focused cursor
+    line, dark blue, the mark takes its dark shade, at 3:1 there. Read from
+    Textual's own theme, not written down."""
+    from rich.color import Color as RichColor
+    from textual.color import Color
+    from textual.theme import BUILTIN_THEMES
+    v = BUILTIN_THEMES["textual-light"].to_color_system().generate()
+    surface, panel, fg = (Color.parse(v[key]) for key in ("surface", "panel", "foreground"))
+    blurred = Color.parse(v["block-cursor-blurred-background"])
+    words = {"background": Color.parse(v["background"]), "surface": surface, "panel": panel,
+             "focused pane": surface.blend(fg, 0.05), "chip": surface.blend(fg, 0.12)}
+    rich = lambda color: RichColor.parse(color.hex if isinstance(color, Color) else color)
+    low = [(status, where, round(_contrast(rich(light), rich(bg)), 2))
+           for status, (dark, light) in hill.app.MARKS.items() for where, bg in words.items()
+           if _contrast(rich(light), rich(bg)) < 4.5]
+    low += [(status, "blurred cursor", round(_contrast(rich(light), rich(panel.blend(blurred.with_alpha(1), blurred.a))), 2))
+            for status, (dark, light) in hill.app.MARKS.items()
+            if _contrast(rich(light), rich(panel.blend(blurred.with_alpha(1), blurred.a))) < 3]
+    low += [(status, "focused cursor", round(_contrast(rich(dark), rich(v["block-cursor-background"])), 2))
+            for status, (dark, light) in hill.app.MARKS.items()
+            if _contrast(rich(dark), rich(v["block-cursor-background"])) < 3]
+    assert low == []
+
+
+def test_on_the_focused_cursor_line_a_mark_takes_its_dark_shade_in_a_light_theme(env, strip):
+    """work/170, as Pierre ruled: the list's cursor line is dark blue while the
+    list has the focus, so there a mark takes its dark-theme shade; elsewhere,
+    and on the cursor of a list without the focus, its light one."""
+    work = env.root / "vault" / "projects" / "work"
+    work.mkdir()
+    (work / "001-wait.md").write_text("---\nstatus: waiting\n---\n# wait\n")
+    (work / "002-other.md").write_text("---\nstatus: waiting\n---\n# other\n")
+    dark, light = hill.app.MARKS["waiting"]
+    glyph = hill.app.GLYPHS["waiting"]
+    seen = {}
+
+    def colour(app, tree, node):
+        text = tree.render_label(node, Style(), Style())
+        style = text.get_style_at_offset(app.console, text.plain.index(glyph))
+        return style.color.triplet.hex if style.color else None
+
+    async def look(app, pilot):
+        app.theme = "textual-light"
+        notes = app.get_screen_notes()
+        notes.select_path(str(work / "001-wait.md"))
+        await pilot.pause()
+        tree = notes.query_one("#notes", NotesTree)
+        tree.focus()
+        await pilot.pause()
+        other = next(node for node in _walk(tree.root) if getattr(node.data, "relpath", "").endswith("002-other.md"))
+        seen["cursor"], seen["other"] = colour(app, tree, tree.cursor_node), colour(app, tree, other)
+        app.set_focus(None)
+        await pilot.pause()
+        seen["blurred"] = colour(app, tree, tree.cursor_node)
+
+    drive(look)
+    assert seen == {"cursor": dark, "other": light, "blurred": light}
+
+
+def test_replica_marks_written_from_two_threads_at_once_both_land(state_home):
+    """work/171: the two groups' heading picks write replica.json from worker
+    threads; written at once, each mark lands and the file stays whole."""
+    state_home.mkdir(parents=True, exist_ok=True)
+    (state_home / "replica.json").write_text(json.dumps({"read": "r-0", "digest": "r-0-d"}))
+    for n in range(30):
+        threads = [threading.Thread(target=hill.app._write_replica_read, kwargs={"read": f"r-{n}"}),
+                   threading.Thread(target=hill.app._write_replica_read, kwargs={"digest": f"r-{n}-d"})]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert json.loads((state_home / "replica.json").read_text()) == {"read": f"r-{n}", "digest": f"r-{n}-d"}, n
+
+
+# -- a click rules a timed Decide (work/179) --
+
+TIMED_DECIDE = "- [ ] Decide: (auto-pick at 2026-12-02T03:09Z: keep it) Keep the old path?"
+
+
+def _decide_vault(env, monkeypatch, *extra, status="waiting", meta=""):
+    """An item with an untimed Decide, a timed one and a mention of one in
+    its Notes, and `rule` recorded rather than run on git."""
+    work = env.root / "vault" / "projects" / "work"
+    work.mkdir(exist_ok=True)
+    (work / "001-decide.md").write_text(
+        f"---\nstatus: {status}\nsince: 2026-11-30\n{meta}---\n# 001-decide\n\n## Goal\nx\n\n## Before\n"
+        f"- [ ] Decide: which way?\n{TIMED_DECIDE}\n" + "".join(line + "\n" for line in extra)
+        + f"\n## Notes\n- the form: `{TIMED_DECIDE}`\n\n## Done when\n- y\n")
+    ruled = []
+
+    def fake_rule(path, instant, option, day, message, homed_here=True):
+        ruled.append((Path(path).name, instant, option, day, message, homed_here))
+        return hill.go.Claimed("pushed")
+
+    monkeypatch.setattr(hill.app, "rule", fake_rule)
+    return work, ruled
+
+
+def _decide_seen(env, *acts):
+    seen = {}
+
+    def look(app):
+        notes = app.get_screen_notes()
+        notes.select_path(str(env.root / "vault" / "projects/work/001-decide.md"))
+        seen["info"] = notes.note_info(notes.current)
+        seen["shown"] = str(notes.query_one("#preview-decide").render())
+        seen["hidden"] = notes.query_one("#preview-decide").has_class("-hidden")
+
+    drive(look, *acts)
+    return seen
+
+
+def test_a_timed_decide_shows_in_the_preview_with_a_click_that_rules_it(env, strip, monkeypatch):
+    _decide_vault(env, monkeypatch)
+    seen = _decide_seen(env)
+    assert seen["info"]["decide"] == [{"instant": "2026-12-02T03:09Z", "option": "keep it",
+                                       "question": "Keep the old path?"}]  # the untimed one, and Notes', aren't
+    assert not seen["hidden"] and "rule: keep it" in seen["shown"] and "Keep the old path?" in seen["shown"]
+
+
+@pytest.mark.parametrize("status, meta", [("done", ""), ("dropped", ""), ("ready", "loop: x\n")])
+def test_no_click_rules_a_closed_or_loop_items_timed_decide(env, strip, monkeypatch, status, meta):
+    """A loop item's asks are its driver's, which fires its run only on its
+    own tick (179's Decide)."""
+    _decide_vault(env, monkeypatch, status=status, meta=meta)
+    seen = _decide_seen(env)
+    assert "decide" not in seen["info"] and seen["hidden"]
+
+
+def _rule_click(env):
+    def act(app):
+        app.get_screen_notes().select_path(str(env.root / "vault" / "projects/work/001-decide.md"))
+        app.side_key("preview", "decide_pick:0")
+    return act
+
+
+def _answer(strip, value):
+    return lambda app: app.client.handlers["answer"]({"id": strip.asked()[-1]["id"], "value": value})
+
+
+def test_a_click_on_a_timed_decide_asks_then_rules_it_with_its_option(env, strip, monkeypatch):
+    work, ruled = _decide_vault(env, monkeypatch)
+    monkeypatch.setattr(hill.app, "this_host", lambda: "mac")
+    drive(_rule_click(env), _answer(strip, None), _settle)
+    assert strip.asked()[-1]["question"] == "Rule 001-decide's timed Decide now with “keep it”? Ret yes, Esc no"
+    assert ruled == []  # Esc: nothing
+    drive(_rule_click(env), _answer(strip, "yes"), _settle)
+    assert ruled == [("001-decide.md", "2026-12-02T03:09Z", "keep it", date.today(),
+                      "001-decide: Decided keep it, by click in mac's palace (work/179)", True)]
+    assert ("decide_pick", "click", "Preview") in used(strip)
+
+
+def test_a_timed_decide_ruled_meanwhile_is_said_and_left(env, strip, monkeypatch):
+    work, ruled = _decide_vault(env, monkeypatch)
+    ticked = lambda app: (work / "001-decide.md").write_text(
+        (work / "001-decide.md").read_text().replace(TIMED_DECIDE, "- [x] Auto-picked 2026-12-02T03:09Z: keep it "
+                                                                   "(no answer in 12 h). Keep the old path?", 1))
+    drive(_rule_click(env), ticked, _answer(strip, "yes"), _settle)
+    assert ruled == []
+
+
+def test_with_a_live_session_on_the_item_the_ruling_is_typed_there(env, strip, monkeypatch):
+    work, ruled = _decide_vault(env, monkeypatch)
+    tmux = []
+    monkeypatch.setattr(hill.app.PalaceApp, "tmux", lambda self, *args: tmux.append(args) or "")
+    key = str(work / "001-decide.md")
+    drive(sessions({key: "idle"}, pane="%7"), _rule_click(env), _answer(strip, "yes"), _settle)
+    typed = [args for args in tmux if args[:4] == ("send-keys", "-t", "%7", "-l")]
+    assert ruled == [] and len(typed) == 1
+    words = typed[0][4]
+    assert words.startswith("Rule the timed Decide (auto-pick at 2026-12-02T03:09Z: keep it) in Before")
+    assert f'- [x] Decided {date.today()}: keep it (Pierre: "by click in palace"; recommended: keep it)' in words
+    assert ("send-keys", "-t", "%7", "Enter") in tmux
+    # Busy, or asking you something: nothing typed, nothing written.
+    for state in ("answering", "asks"):
+        tmux.clear()
+        drive(sessions({key: state}, pane="%7"), _rule_click(env), _answer(strip, "yes"), _settle)
+        assert ruled == [] and not [args for args in tmux if args[0] == "send-keys"]
+
+
+def test_a_session_palace_didnt_start_holds_the_item_and_nothing_is_ruled(env, strip, monkeypatch):
+    work, ruled = _decide_vault(env, monkeypatch)
+    monkeypatch.setattr(hill.app.PalaceApp, "held_by", lambda self, note: {"id": "d786e806-1", "status": "idle"})
+    drive(_rule_click(env), _answer(strip, "yes"), _settle)
+    assert ruled == []
+
+
+# -- a go asked from outside palace's screen (work/186) --
+
+def _ask(item, by="parker:phone", ids=None):
+    """Write a request for `item`'s go into palace's state folder, as a
+    caller outside palace does, and let palace read it (its 1 s tick)."""
+    async def act(app, pilot):
+        await app.workers.wait_for_complete()  # the list's first read of the scan and git (git_read)
+        await pilot.pause()
+        rid = hill.asked.ask(item, by)
+        if ids is not None:
+            ids.append(rid)
+        app.check_claude()
+    return act
+
+
+def _answers():
+    """Each request's last answer, by the item it named."""
+    folder = hill.asked.asked_dir()
+    return {(got := json.loads(p.read_text())).get("item"): got for p in folder.glob("*.answer")} \
+        if folder.is_dir() else {}
+
+
+def test_a_go_asked_from_outside_starts_its_session_as_go_item_does_and_asks_nothing(env, strip, work_scan, scripts,
+                                                                                    monkeypatch):
+    work, claims = _go_vault(env, work_scan, monkeypatch, "mac")
+    messages = []
+    fake = hill.app.claim
+    monkeypatch.setattr(hill.app, "claim", lambda path, fields, still_waits, message, homed_here=True:
+                        messages.append(message) or fake(path, fields, still_waits, message, homed_here))
+    starts, with_pane = _pane(monkeypatch)
+    overview = lambda app: app.client.handlers["command"]({"line": "select projects 003",
+                                                            "overview": "projects/work/003-mac-due.md"})
+    key = str(work / "001-mac-go.md")
+    seen = []
+    drive(with_pane, overview, _ask("projects/work/001-mac-go.md"), _settle,
+          lambda app: seen.append(dict(_answers()["projects/work/001-mac-go.md"])),
+          lambda app: app.take_requests({key: {"state": "idle", "cwd": key, "session": "abc-123",
+                                               "at": time.time() + 1}}))
+    assert (seen[0]["state"], seen[0]["how"], seen[0]["key"]) == ("taken", "session", key)  # a pane, no session yet
+    assert strip.asked() == []  # no question, though the Overview is on another item: nobody may be at the screen
+    assert claims == [("001-mac-go.md", {"status": "doing", "since": date.today()}, True, True)]
+    assert starts == ["001-mac-go.md"]
+    assert messages == ["001-mac-go: go asked by parker:phone from mac's palace (doing, its session starts)"]
+    got = _answers()["projects/work/001-mac-go.md"]
+    assert (got["state"], got["how"], got["key"], got["session"]) == ("given", "session", key, "abc-123")
+    rows = [json.loads(line) for line in (env.root / "vault" / "goes" / "mac.jsonl").read_text().splitlines()]
+    assert [(r["item"], r["kind"], r.get("by")) for r in rows] == [("projects/work/001-mac-go.md", "single",
+                                                                     "parker:phone")]
+
+
+def test_a_go_asked_on_the_runners_machine_writes_go_for_the_runner_and_says_so(env, strip, work_scan, scripts,
+                                                                                monkeypatch):
+    work, claims = _go_vault(env, work_scan, monkeypatch, "server")
+    starts, with_pane = _pane(monkeypatch)
+    drive(with_pane, _ask(str(env.root / "vault" / "projects" / "work" / "002-server-go.md")), _settle)
+    assert claims == [("002-server-go.md", {"go": date.today()}, True, True)] and starts == []
+    got = _answers()[str(env.root / "vault" / "projects" / "work" / "002-server-go.md")]
+    assert (got["state"], got["how"]) == ("given", "runner") and "key" not in got
+
+
+def test_a_go_asked_names_the_session_once_its_hook_does(env, strip, work_scan, scripts, monkeypatch):
+    work, claims = _go_vault(env, work_scan, monkeypatch, "mac")
+    starts, with_pane = _pane(monkeypatch)
+    key = str(work / "001-mac-go.md")
+    hook_names_it = lambda app: app.take_requests({key: {"state": "answering", "cwd": key, "session": "abc-123",
+                                                         "at": time.time() + 1}})
+    seen = []
+    drive(with_pane, _ask("projects/work/001-mac-go.md"), _settle,
+          lambda app: app.take_requests({key: {"state": "answering", "cwd": key}}),  # not named yet
+          lambda app: seen.append(dict(_answers()["projects/work/001-mac-go.md"])), hook_names_it)
+    assert seen[0]["state"] == "taken" and "session" not in seen[0]
+    got = _answers()["projects/work/001-mac-go.md"]
+    assert (got["state"], got["how"], got["session"]) == ("given", "session", "abc-123")
+
+
+def _refusals(env, work, monkeypatch, strip):
+    return {
+        "doing": (lambda: (work / "005-doing.md").write_text("---\nstatus: doing\n---\n"),
+                  "projects/work/005-doing.md", "doesn't wait on your go"),
+        "missing": (lambda: None, "projects/work/099-none.md", "palace's folder has no such item"),
+        "mirror": (lambda: monkeypatch.setattr(hill.app, "read_mirrors", lambda: {work.parent: "server"}),
+                   "projects/work/001-mac-go.md", "is a mirror's"),
+        "held": (lambda: monkeypatch.setattr(PalaceApp, "held_by", lambda self, note: {"id": "s1234567-desk", "pid": 1}),
+                 "projects/work/001-mac-go.md", "no go given"),
+        "taken": (lambda: monkeypatch.setattr(hill.app, "claim", lambda *a, **k: hill.go.Claimed("taken")),
+                  "projects/work/001-mac-go.md", "the other machine gave its go first"),
+        "unpushable": (lambda: monkeypatch.setattr(hill.app, "claim",
+                                                   lambda *a, **k: hill.go.Claimed("refused", "behind origin")),
+                       "projects/work/001-mac-go.md", "can't be pushed (behind origin)"),
+    }
+
+
+@pytest.mark.parametrize("case", ["doing", "missing", "mirror", "held", "taken", "unpushable"])
+def test_a_go_asked_that_palace_wont_give_is_answered_refused_with_why(env, strip, work_scan, scripts, monkeypatch,
+                                                                       case):
+    work, claims = _go_vault(env, work_scan, monkeypatch, "mac")
+    starts, with_pane = _pane(monkeypatch)
+    setup, item, why = _refusals(env, work, monkeypatch, strip)[case]
+    setup()
+    drive(with_pane, _ask(item), _settle)
+    got = _answers()[item]
+    assert got["state"] == "refused" and why in got["why"], got
+    assert starts == []
+
+
+def test_a_go_asked_without_claudes_pane_is_refused(env, strip, work_scan, scripts, monkeypatch):
+    work, claims = _go_vault(env, work_scan, monkeypatch, "mac")
+    _pane(monkeypatch)
+    drive(lambda app: setattr(app, "sides", None), _ask("projects/work/001-mac-go.md"), _settle)
+    got = _answers()["projects/work/001-mac-go.md"]
+    assert got["state"] == "refused" and "needs Claude's pane" in got["why"] and claims == []
+
+
+def test_a_go_asked_on_an_item_the_list_hides_is_refused_as_g_g_is(env, strip, work_scan, scripts, monkeypatch):
+    work, claims = _go_vault(env, work_scan, monkeypatch, "mac")
+    starts, with_pane = _pane(monkeypatch)
+    drive(with_pane, command("status running"), _ask("projects/work/001-mac-go.md"), _settle)
+    got = _answers()["projects/work/001-mac-go.md"]
+    assert got["state"] == "refused" and "the list hides it" in got["why"] and claims == []
+
+
+def test_a_go_asked_whose_claim_fails_is_answered_failed(env, strip, work_scan, scripts, monkeypatch):
+    work, claims = _go_vault(env, work_scan, monkeypatch, "mac")
+    starts, with_pane = _pane(monkeypatch)
+
+    def broken(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(hill.app, "claim", broken)
+    drive(with_pane, _ask("projects/work/001-mac-go.md"), _settle)
+    got = _answers()["projects/work/001-mac-go.md"]
+    assert got["state"] == "failed" and "disk full" in got["why"]
+
+
+def test_a_go_asked_still_queued_when_palace_quits_is_refused(env, strip, work_scan, scripts, monkeypatch):
+    work, claims = _go_vault(env, work_scan, monkeypatch, "mac")
+    starts, with_pane = _pane(monkeypatch)
+    drive(with_pane, _ask("projects/work/001-mac-go.md"), _ask("projects/work/003-mac-due.md"), _settle)
+    assert starts == ["001-mac-go.md"]  # the second waits for the first to answer
+    answers = _answers()
+    first = answers["projects/work/001-mac-go.md"]
+    assert first["state"] == "failed" and "palace quit before 001-mac-go's session said it started" in first["why"]
+    got = answers["projects/work/003-mac-due.md"]
+    assert got["state"] == "refused" and "palace quit" in got["why"]
+
+
+def test_a_go_asked_twice_for_one_item_gives_one_go(env, strip, work_scan, scripts, monkeypatch):
+    work, claims = _go_vault(env, work_scan, monkeypatch, "mac")
+    starts, with_pane = _pane(monkeypatch)
+    ids = []
+
+    async def twice_in_one_tick(app, pilot):  # a double tap: both wait when palace reads the folder
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        ids.extend(hill.asked.ask("projects/work/003-mac-due.md", "parker:phone") for _ in range(2))
+        app.check_claude()
+
+    drive(with_pane, twice_in_one_tick, _settle)
+    assert [c[0] for c in claims] == ["003-mac-due.md"] and starts == ["003-mac-due.md"]
+    first, second = (hill.asked.read_answer(rid) for rid in ids)
+    assert first["how"] == "session"
+    assert second["state"] == "refused" and "already" in second["why"]
+
+
+def test_a_go_asked_whose_session_never_names_itself_is_answered_failed(env, strip, work_scan, scripts, monkeypatch):
+    """A pane can open and end with no session in it (known-issues
+    go-pane-ended-before-start): the answer stays taken until the session's
+    first hook names it, and says failed once ASKED_START passes."""
+    work, claims = _go_vault(env, work_scan, monkeypatch, "mac")
+    starts, with_pane = _pane(monkeypatch)
+    seen = []
+    later = lambda app: app.asked_started.update({k: (rid, 0.0) for k, (rid, _) in app.asked_started.items()})
+    drive(with_pane, _ask("projects/work/001-mac-go.md"), _settle,
+          lambda app: app.take_requests({}), lambda app: seen.append(dict(_answers()["projects/work/001-mac-go.md"])),
+          later, lambda app: app.take_requests({}))
+    assert seen[0]["state"] == "taken"
+    got = _answers()["projects/work/001-mac-go.md"]
+    assert got["state"] == "failed" and "didn't start within 60 s" in got["why"] and got["key"] == str(work / "001-mac-go.md")
+
+
+def test_a_go_asked_isnt_given_by_the_session_an_items_last_one_left_behind(env, strip, work_scan, scripts,
+                                                                           monkeypatch):
+    """The hook keeps an ended session's id in its state (SessionEnd sets
+    state None): an item with history holds one before its new pane opens.
+    Only a live state written since the start names the new session."""
+    work, claims = _go_vault(env, work_scan, monkeypatch, "mac")
+    starts, with_pane = _pane(monkeypatch)
+    key = str(work / "001-mac-go.md")
+    old = {key: {"state": None, "ended": "other", "cwd": key, "session": "old-one", "at": 1.0}}
+    stale_live = {key: {"state": "idle", "cwd": key, "session": "old-one", "at": 1.0}}
+    seen = []
+    drive(with_pane, _ask("projects/work/001-mac-go.md"), _settle,
+          lambda app: app.take_requests(old), lambda app: app.take_requests(stale_live),
+          lambda app: seen.append(_answers()["projects/work/001-mac-go.md"]["state"]))
+    assert seen == ["taken"]
+
+
+def test_a_request_waits_in_the_folder_until_the_list_has_read_the_scan(env, strip, work_scan, scripts, monkeypatch):
+    work, claims = _go_vault(env, work_scan, monkeypatch, "mac")
+    starts, with_pane = _pane(monkeypatch)
+    seen = []
+
+    def unread(app):
+        app.get_screen_notes().git_read = False
+
+    def look(app):
+        seen.append(sorted(p.suffix for p in hill.asked.asked_dir().iterdir()))
+
+    def read(app):
+        app.get_screen_notes().git_read = True
+        app.check_claude()
+
+    drive(with_pane, unread, _ask("projects/work/001-mac-go.md"), look, read, _settle)
+    assert seen == [[".json"]]  # left where it was, unanswered
+    assert [c[0] for c in claims] == ["001-mac-go.md"]
+
+
+def test_a_session_a_go_asked_started_is_answered_by_the_palace_after_a_restart(env, strip, work_scan, scripts,
+                                                                               monkeypatch):
+    """palace restarted alone, its sessions run on: the next palace takes up
+    the answers still taken with a session's key, and names the session."""
+    work, claims = _go_vault(env, work_scan, monkeypatch, "mac")
+    _pane(monkeypatch)
+    key = str(work / "001-mac-go.md")
+    hill.asked.answer("r-restart", "taken", item="projects/work/001-mac-go.md", how="session", key=key)
+    drive(lambda app: app.take_requests({key: {"state": "answering", "cwd": key, "session": "s-9",
+                                                "at": time.time() + 1}}))
+    got = hill.asked.read_answer("r-restart")
+    assert (got["state"], got["session"]) == ("given", "s-9")

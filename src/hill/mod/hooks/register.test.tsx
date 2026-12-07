@@ -39,7 +39,7 @@ test('a press on the status shows the statuses; a press on one asks palace to se
   const ui = await $.ui.mount({ plugin: 'hill', surface: 'terminal', component: 'AbovePrompt', props: PROPS })
   expect(await ui.find({ key: 'status-done' })).toBeUndefined()
   await ui.press({ key: 'status' })
-  expect(await ui.findAll({ type: 'Button' })).toHaveLength(1 + 6 + 1 + 1)  // the status, the others, next, clear
+  expect(await ui.findAll({ type: 'Button' })).toHaveLength(1 + 6 + 1 + 2)  // the status, the others, next, what's next and clear
   expect(await ui.find({ key: 'status-doing' })).toBeUndefined()  // its own: no chip
   await ui.press({ key: 'status-done' })
   expect(written).toEqual([['/s/claude/0123abcd.command', 'set-status done\n']])
@@ -56,7 +56,7 @@ test('outside palace the status is text: there is no command file', async ($, on
   await $.session.start({ cwd: '/p/projects/hill', surface: 'terminal', isInteractive: true })
   const ui = await $.ui.mount({ plugin: 'hill', surface: 'terminal', component: 'AbovePrompt', props: PROPS })
   expect(await ui.find({ key: 'status' })).toBeUndefined()
-  expect(await ui.findAll({ type: 'Button' })).toHaveLength(2)  // next and clear
+  expect(await ui.findAll({ type: 'Button' })).toHaveLength(3)  // next, what's next and clear
 })
 
 test('while Claude works the status is text', async ($, on) => {
@@ -91,7 +91,7 @@ test('outside palace the decisions are text: there is no command file', async ($
   await $.session.start({ cwd: '/p/projects/hill', surface: 'terminal', isInteractive: true })
   const ui = await $.ui.mount({ plugin: 'hill', surface: 'terminal', component: 'AbovePrompt', props: PROPS })
   expect(await ui.find({ key: 'asks' })).toBeUndefined()
-  expect(await ui.findAll({ type: 'Button' })).toHaveLength(2)  // next and clear
+  expect(await ui.findAll({ type: 'Button' })).toHaveLength(3)  // next, what's next and clear
 })
 
 test('statuses opened before a prompt are put away when its turn ends', async ($, on) => {
@@ -117,7 +117,7 @@ function runs(on: any, ran: string[]) {
   })
 }
 
-test('idle on an item with nothing to commit, the band offers clear alone; a press runs /clear', async ($, on) => {
+test("idle on an item with nothing to commit, the band's row is what's next and clear; a press on clear runs /clear", async ($, on) => {
   const written: [string, string][] = []
   const ran: string[] = []
   palace(on, ENV, written)
@@ -127,6 +127,7 @@ test('idle on an item with nothing to commit, the band offers clear alone; a pre
   expect(await ui.find({ key: 'clear' })).toBeDefined()
   expect(await ui.find({ key: 'push' })).toBeUndefined()
   expect(await ui.find({ key: 'wrap' })).toBeUndefined()
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.key).slice(-2)).toEqual(['whats-next', 'clear'])
   await ui.press({ key: 'clear' })
   expect(ran).toEqual(['clear'])
 })
@@ -154,11 +155,75 @@ test('while Claude works there is no clear', async ($, on) => {
   expect(await ui.find({ key: 'clear' })).toBeUndefined()
 })
 
-test('a desk session has no clear: its band is one line of text', async ($, on) => {
+// The what's next chip (work item 184): while Claude is idle, on an item
+// before clear and on a desk under its line, a press submits `what's next`
+// as if typed. The kit drops `consent` before a hook sees it (work item 178),
+// so these see the text; work/184/check reads the consent off a real press.
+function submits(on: any, sent: string[]) {
+  on('prompt.submit', async (_$: unknown, e: { text: string }) => {
+    sent.push(e.text)
+    return { text: e.text }
+  })
+}
+
+test("idle on an item, the band offers what's next; a press submits it", async ($, on) => {
   const written: [string, string][] = []
+  const sent: string[] = []
+  palace(on, ENV, written, '## main\n M src/x.py\n')
+  submits(on, sent)
+  await $.session.start({ cwd: '/p/projects/hill', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ plugin: 'hill', surface: 'terminal', component: 'AbovePrompt', props: PROPS })
+  // with something to commit: after commit and push and wrap, before clear
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.key).slice(-4))
+    .toEqual(['push', 'wrap', 'whats-next', 'clear'])
+  await ui.press({ key: 'whats-next' })
+  expect(sent).toEqual(["what's next"])
+  expect(written).toHaveLength(0)
+})
+
+test("while Claude works on an item there is no what's next", async ($, on) => {
+  const written: [string, string][] = []
+  palace(on, ENV, written)
+  await $.session.start({ cwd: '/p/projects/hill', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ plugin: 'hill', surface: 'terminal', component: 'AbovePrompt',
+                                props: { ...PROPS, isWorking: true } })
+  expect(await ui.find({ key: 'whats-next' })).toBeUndefined()
+})
+
+test("a desk session's band is its line, then what's next, its only button; a press submits it", async ($, on) => {
+  const written: [string, string][] = []
+  const sent: string[] = []
   palace(on, { PALACE_CLAUDE_KEY: '/p/projects/hill', PALACE_SELECT: SELECT }, written)
+  submits(on, sent)
   await $.session.start({ cwd: '/p/projects/hill', surface: 'terminal', isInteractive: true })
   const ui = await $.ui.mount({ plugin: 'hill', surface: 'terminal', component: 'AbovePrompt', props: PROPS })
   expect(await ui.find({ key: 'clear' })).toBeUndefined()
+  expect(await ui.findAll({ type: 'Button' })).toHaveLength(1)
+  await ui.press({ key: 'whats-next' })
+  expect(sent).toEqual(["what's next"])
+})
+
+test("while Claude works a desk session's band is one line of text", async ($, on) => {
+  const written: [string, string][] = []
+  palace(on, { PALACE_CLAUDE_KEY: '/p/projects/hill', PALACE_SELECT: SELECT }, written)
+  await $.session.start({ cwd: '/p/projects/hill', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ plugin: 'hill', surface: 'terminal', component: 'AbovePrompt',
+                                props: { ...PROPS, isWorking: true } })
   expect(await ui.findAll({ type: 'Button' })).toHaveLength(0)
 })
+
+// The status's glyph (work item 162): palace's for each status it marks
+// (app.py's GLYPHS, and DROPPED's hole), in its colour before the word; the
+// dot for one palace draws no glyph for (doing), or one it doesn't know.
+for (const [status, shown] of [
+  ['running', '◐ running'], ['waiting', '□ waiting'], ['done', '✓ done'],
+  ['dropped', '🕳️ dropped'], ['doing', '● doing'], ['parked', '● parked'],
+] as const) {
+  test(`a ${status} item's band shows ${shown}`, async ($, on) => {
+    const written: [string, string][] = []
+    palace(on, ENV, written, '## main\n', `---\nstatus: ${status}\nnext: go on\n---\n# Its glyph\n`)
+    await $.session.start({ cwd: '/p/projects/hill', surface: 'terminal', isInteractive: true })
+    const ui = await $.ui.mount({ plugin: 'hill', surface: 'terminal', component: 'AbovePrompt', props: PROPS })
+    expect(await ui.find({ type: 'Text', text: shown })).toBeDefined()
+  })
+}

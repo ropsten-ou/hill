@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { commandFileOf, hasChanges, isAhead, parseItem, repoOf, setStatusLine, STATUSES } from './parse'
+import { commandFileOf, GLYPHS, hasChanges, isAhead, parseItem, repoOf, setStatusLine, STATUSES } from './parse'
 
 const ITEM = `---
 status: waiting
@@ -75,4 +75,9 @@ test("the band's command file sits beside palace's .select, and only there", () 
 test("a status pressed is one palace command line, in Space t's order", () => {
   expect(setStatusLine('done')).toBe('set-status done\n')
   expect([...STATUSES]).toEqual(['open', 'ready', 'doing', 'waiting', 'running', 'done', 'dropped'])
+})
+
+test("each status's glyph is palace's (app.py's GLYPHS and DROPPED); doing has none", () => {
+  expect(GLYPHS).toEqual({ open: '○', ready: '▶', waiting: '□', running: '◐', done: '✓', dropped: '🕳️' })
+  expect(STATUSES.filter(status => !(status in GLYPHS))).toEqual(['doing'])
 })

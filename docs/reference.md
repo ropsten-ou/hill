@@ -60,6 +60,7 @@ Typed after `:` on the panel's line, or reached by the keys after them in the ke
 - `:select ITEM`: select a note: its path in the folder, or a work item as PROJECT NNN.
 - `:set-status STATUS [ITEM]` (`Space t …`): set the selected work item's status, or ITEM's, with since: today. Choices: `open`, `ready`, `doing`, `waiting`, `running`, `done`, `dropped`.
 - `:work [ITEM]` (`Space w`): the selected work item's session in Claude's pane, or ITEM's: Claude starts on it.
+- `:replica` (`Space v r`): show again the last replica report and digest read, every row, in the Overview.
 - `:go [ITEM|all]` (`Space g …`): give the selected work item its go, or ITEM's, when it's your turn (due or go); all: every one homed on this machine, and the sessions parked here on items doing, in the ticked projects when some are, once you say yes. On the runner's machine a ready item gets go: today and the runner takes it; else it turns doing and its session starts here. Choices: `all`.
 - `:resume all` (`Space g r`): bring back the sessions a crash or hill-ops's end cut off (!), once you say yes, one at a time as :go all starts its sessions; each first checks what its turn left. Choices: `all`.
 - `:sync` (`Space s s`): run the folder's sync script with --pull: what's out of step, pulled, and the work items scanned.
@@ -141,7 +142,7 @@ Typed after `:` on the panel's line, or reached by the keys after them in the ke
 - `due⏳`: your turn: its wait is over, or something stopped that wants you; a click opens its session, and says why (./scan)
 - `go`: ready, and waiting for your go; a click opens its session, and says why; :go gives the go (./scan)
 - `decide N❓`: your turn: N open Decides in Before wait for your answer, in the ready red; a click opens its session (./scan)
-- `veto 15:45⌛`: its timed Decide is picked for you at that time, unless you rule or hold it first; a click opens its session (./scan)
+- `veto 15:45⌛`: its timed Decide is picked for you at that time, unless you rule or hold it first; a click opens its session, and *rule:* in its preview rules it now (./scan)
 - `pick⏳`: dim: a timed Decide is due, the runner's next pass ticks it, nothing for you (./scan)
 - `parked`: dim: its project is in maintenance, so it waits on nobody, its Decides included (./scan)
 - `run⏳`: dim: the runner takes it at its next pass, nothing for you (./scan)
@@ -175,7 +176,7 @@ Typed after `:` on the panel's line, or reached by the keys after them in the ke
 ### Overview
 
 - `Ret or click`: in hill-ops's Overview: select the line's item; one that's your turn shows its session and says why, the focus staying in the panel
-- `◆ replica`: replica's unread wake reports: picking it, or a line under it, marks them read
+- `◆ replica`: replica's unread wake reports: picking it marks them read; a line under it selects its item and dims
 
 ### palace
 
@@ -186,6 +187,7 @@ Typed after `:` on the panel's line, or reached by the keys after them in the ke
 - `!`: your shell, in the folder
 - `Tab`: the next pane, on to the preview's beside palace, and back
 - `:restart pending`: in a pane's top line, with a restart pending: click it to run :restart
+- `⚠ stuck`: in palace's top line, a repo stuck on sync an hour or more: click it to merge origin in and push, on its machine, once you say yes
 - `mouse`: move it over a pane to give that pane the focus, which makes it lighter; a nudge doesn't take the focus back from where a key moved it
 - `q or Ctrl-q`: quit; changed notes are committed and pushed
 - `Alt-c`: ask Claude, on the line under the settings in hill-ops's strip, or back to it

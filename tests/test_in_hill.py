@@ -157,7 +157,9 @@ def test_palace_starts_in_hill_with_its_preview_and_claude_beside_it_and_the_str
     tmux("send-keys", "-t", preview, ",")  # the settings, on the preview's group, under it
     until(lambda: panes()[strip][3:] == (10, 1), "the strip grown and focused")
     until(lambda: "Show the selected note" in screen(strip), "the Preview group")
-    until(lambda: "can't start" in screen(strip) and "ask Claude, or : for palace's commands" in screen(strip), "Claude's lines")
+    # The tip line offers one on Alt-c: none comes unasked by default (hill-ops work/058).
+    until(lambda: "A tip from Claude" in screen(strip) and "ask Claude, or : for palace's commands" in screen(strip),
+          "Claude's lines")
 
     tmux("send-keys", "-t", strip, "Enter")  # Preview: on -> off
     prefs = tmp_path / "palace" / "settings.json"

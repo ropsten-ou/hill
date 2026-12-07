@@ -331,6 +331,22 @@ def test_desk_text_draws_each_kinds_mark_and_a_click_per_row():
     assert many.plain.splitlines()[-1].strip() == f"+{21 - 12} more"
 
 
+def test_decide_text_draws_a_rule_chip_per_timed_decide_and_its_click():
+    """work/179: *rule: <option>* on a chip, its click `pick(n)`, then when
+    it's picked and the question, clipped to the pane."""
+    from hill.side import PUSH_WIDTH, decide_text, decide_pick
+    assert decide_text(None).plain == "" and decide_text([]).plain == ""
+    decides = [{"instant": "2026-12-02T03:09Z", "option": "keep it", "question": "Keep the old path?"},
+               {"instant": "2026-12-03T00:00Z", "option": "drop", "question": "x " * 80}]
+    text = decide_text(decides, decide_pick)
+    lines = text.plain.splitlines()
+    assert lines[0] == " rule: keep it  auto-picks 2026-12-02T03:09Z: Keep the old path?"
+    assert lines[1].startswith(" rule: drop ") and len(lines[1]) <= PUSH_WIDTH
+    clicks = [(text.plain[span.start:span.end], span.style.meta.get("@click"))
+              for span in text.spans if hasattr(span.style, "meta") and span.style.meta]
+    assert clicks == [(" rule: keep it ", "app.key('decide_pick:0')"), (" rule: drop ", "app.key('decide_pick:1')")]
+
+
 def test_the_preview_pane_shows_a_screen_capture_as_the_screen_it_holds(socket):
     """hill-ops work/053, part 3: a note palace sends with `screen` shows
     as the screen its body holds, in its colours, not as Markdown."""

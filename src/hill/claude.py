@@ -68,6 +68,13 @@ ITEM = re.compile(r"/work/(\d+)-[^/]+(?<!-sample)\.md$")
 WORK = "go"
 """What palace's `:work` asks Claude on a work item: the item says the
 rest (palace's README, What a work item is)."""
+RULE_TYPED = ("Rule the timed Decide (auto-pick at {instant}: {option}) in Before with its option, as mine, "
+              "by click in palace: tick it `- [x] Decided {day}: {option} (Pierre: \"by click in palace\"; "
+              "recommended: {option})`, its question kept, then carry on.")
+"""What a click on a timed Decide in the preview types into the item's own
+idle session (App.rule_decide, work/179): your ruling, as a question of
+yours, never WORK nor one of MARKS; fixed words first, so an option that
+starts `/` or `!` doesn't begin the line."""
 SELECT_FILE = "PALACE_SELECT"
 """Set in Claude's environment, to a file: a note's path written there
 selects the note in palace's list."""
@@ -666,8 +673,6 @@ def hook() -> None:
     entry["pane"] = os.environ.get("TMUX_PANE") or entry.get("pane")
     session = event.get("session_id")
     if isinstance(session, str) and session:
-        if name == "SessionStart" and session != session_of(key):
-            write_session(key, session)  # such as after /clear
         if name == "SessionStart":
             entry["started"] = time.time()  # for the note a project's session starts on (desk_note)
             entry.pop("ended", None)
@@ -683,6 +688,10 @@ def hook() -> None:
                 print(json.dumps({"decision": "block", "reason": said}))  # Claude never sees the go
                 return
             print(json.dumps({"systemMessage": said}))  # shown in the session; the go goes on to Claude (work/145)
+        if isinstance(session, str) and session and session != session_of(key):
+            # Named at its first question, not at its start (work/168): a session started and
+            # left, or a /clear with nothing after it, keeps the item's last session.
+            write_session(key, session)
         mine = isinstance(prompt, str) and prompt.startswith(MARKS)
         if not (isinstance(prompt, str) and prompt.lstrip().startswith(TASK_NOTIFICATION)):
             entry["wrote_back" if mine else "asked"] = time.time()
@@ -885,6 +894,9 @@ def run_pane(key: str, cwd: str, state: str, claude: list[str], done: bool = Fal
         cut = False  # checked once; offered again, it carries on as any session
         entry = state_of(key) or {"key": key, "cwd": cwd, "pane": pane, "state": None}
         entry["launched"] = time.time()  # palace keeps it, before its hooks say how it stands
+        for flag in ("--session-id", "--resume"):
+            if flag in argv:  # palace's own session, known before its hooks and its item's session:
+                entry["session"] = argv[argv.index(flag) + 1]
         _write_text(state_file(key), json.dumps(entry))
         try:
             status = _call(argv, cwd)
@@ -1008,8 +1020,7 @@ def _offer(key: str, cwd: str, claude: list[str], cut: bool = False) -> list[str
     if cut:
         first = f"{CUT_OFF}\n\n{first}" if first else CUT_OFF
     if not resume:
-        session = str(uuid.uuid4())
-        write_session(key, session)
+        session = str(uuid.uuid4())  # the item names it at its first question, from the hook (work/168)
     assert session is not None
     return [*claude, "--name", _agent_name(key), "--settings", str(_settings()), "--plugin-dir", str(MOD),
             *(["--resume", session] if resume else ["--session-id", session]), *([first] if first else [])]
@@ -1084,8 +1095,8 @@ def _go_given(key: str, first: str) -> bool:
     status, here = awaits
     path, waits = Path(key), session_waits(status)
     if not gone:
-        print("It waits for your go, and this starts it unclaimed: checking origin first…")
-        with _uninterrupted():
+        print("It waits for your go, and this starts it unclaimed: checking origin first (Ctrl-C waits)…")
+        with _uninterrupted(STILL_CHECKING):
             taken = taken_there(path, waits)
         if not taken:
             return True
@@ -1096,7 +1107,7 @@ def _go_given(key: str, first: str) -> bool:
         except (EOFError, KeyboardInterrupt):
             return False
         return True
-    print(f"{'It is open' if status == 'open' else 'It waits for your go'}: claiming it (a fetch first)…")
+    print(f"{'It is open' if status == 'open' else 'It waits for your go'}: claiming it (a fetch first; Ctrl-C waits)…")
     _keep(key, True)  # palace ends a pane not launched when the cursor moves on: not while it claims
     with _uninterrupted():
         given, said = _claim_go(key, status, here)
@@ -1180,12 +1191,21 @@ def _keep(key: str, on: bool) -> None:
     _write_text(state_file(key), json.dumps(entry))
 
 
+STILL_CLAIMING = "Still claiming: it can't be left half made"
+STILL_CHECKING = "Still checking origin: it can't be cut short"
+
+
 class _uninterrupted:
-    """Ctrl-C and Ctrl-\\ ignored while a go's git runs, by its git too
-    (SIG_IGN is inherited), so a claim isn't cut off half made."""
+    """Ctrl-C and Ctrl-\\ answered with `said` while a go's git runs, which
+    never gets them: go.py starts its git in a session of its own, outside
+    the terminal's group, so a claim isn't cut off half made (work/172)."""
+
+    def __init__(self, said: str = STILL_CLAIMING) -> None:
+        self.said = said
 
     def __enter__(self) -> None:
-        self.saved = {signum: signal.signal(signum, signal.SIG_IGN) for signum in (signal.SIGINT, signal.SIGQUIT)}
+        self.saved = {signum: signal.signal(signum, lambda *_: print(self.said, flush=True))
+                      for signum in (signal.SIGINT, signal.SIGQUIT)}
 
     def __exit__(self, *exc: object) -> None:
         for signum, handler in self.saved.items():

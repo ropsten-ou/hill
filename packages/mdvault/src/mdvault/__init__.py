@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from collections import Counter
 from urllib.parse import unquote
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
 
@@ -146,6 +147,9 @@ class Note:
     decisions: int = 0
     """How many decisions wait in the body's `## Before` section: its
     unticked `- [ ] Decide:` lines."""
+    meta: dict = field(default_factory=dict)
+    """The frontmatter as it was read with the note: every field, also
+    those the note has no name for. `read()` reads it again from disk."""
 
     @property
     def links(self) -> list[str]:
@@ -170,15 +174,29 @@ class Note:
 def _note_path(root: Path, note: Path, target: str, suffixes: tuple[str, ...]) -> str | None:
     """Where a Markdown link from `note` points, as a path in the vault, if
     it points to a note there (a folder counts as its README)."""
+    path = _target_path(root, note, target)
+    return _where(root, path, suffixes, {}) if path else None
+
+
+def _target_path(root: Path, note: Path, target: str) -> str | None:
+    """The full path a Markdown link from `note` names, if it is in the
+    vault: from the text and the note's place alone, no disk."""
     base = root if target.startswith("/") else note.parent
-    path = Path(os.path.normpath(base / target.lstrip("/")))
-    if os.path.commonpath([root, path]) != str(root):
-        return None
+    path = os.path.normpath(base / target.lstrip("/"))
+    return path if os.path.commonpath([root, path]) == str(root) else None
+
+
+def _where(root: Path, full: str, suffixes: tuple[str, ...], seen: dict[str, str | None]) -> str | None:
+    """The path in the vault of the note at `full`, a folder counting as its
+    README; None if it isn't a note's. This asks the disk, once per path
+    for one `seen`."""
+    if full in seen:
+        return seen[full]
+    path = Path(full)
     if path.is_dir():
         path = next((path / n for n in ("README.md", "readme.md", "index.md") if (path / n).is_file()), path)
-    if path.suffix not in suffixes:
-        return None
-    return path.relative_to(root).as_posix()
+    seen[full] = where = path.relative_to(root).as_posix() if path.suffix in suffixes else None
+    return where
 
 
 MARKDOWN = (".md", ".markdown")
@@ -188,11 +206,20 @@ loads plain: its file name as title, no fields, links or decisions."""
 
 
 def _load(root: Path, path: Path, suffixes: tuple[str, ...] = (".md",)) -> Note:
+    return _load_raw(root, path, suffixes)[0]
+
+
+def _load_raw(root: Path, path: Path, suffixes: tuple[str, ...],
+              seen: dict[str, str | None] | None = None) -> tuple[Note, list[tuple[str, str]]]:
+    """A note read from disk, and its links as written (_raw_refs), which a
+    vault keeps to look them up again without reading the note. `seen` is
+    what one reading of the vault has asked the disk so far (_where)."""
     try:
         text = path.read_text(errors="replace") if path.suffix in MARKDOWN else ""
     except OSError:
         text = ""
     meta, body = parse(text)
+    raw = _raw_refs(root, path, body)
     title = meta.get("title")
     updated = meta.get("updated_at")
     if isinstance(updated, (int, float)) and not isinstance(updated, bool):
@@ -204,13 +231,14 @@ def _load(root: Path, path: Path, suffixes: tuple[str, ...] = (".md",)) -> Note:
         relpath=path.relative_to(root).as_posix(),
         title=str(title) if title else path.stem,
         tags=_tags(meta.get("tags")),
-        refs=_refs(root, path, body, suffixes),
+        refs=_resolve(root, raw, suffixes, {} if seen is None else seen),
         modified=modified,
         pinned=meta.get("pinned") is True,
         status=str(meta.get("status") or "").strip().casefold(),
         since=_date(meta.get("since")),
         decisions=_decisions(body),
-    )
+        meta=meta,
+    ), raw
 
 
 # A `## Before` section, up to the next heading of its level or above.
@@ -225,14 +253,36 @@ def _decisions(body: str) -> int:
     return len(_DECIDE.findall(before.group(1))) if before else 0
 
 
-def _refs(root: Path, path: Path, body: str, suffixes: tuple[str, ...]) -> list[tuple[str, str]]:
-    refs = []
+def _raw_refs(root: Path, path: Path, body: str) -> list[tuple[str, str]]:
+    """A note's links in order, before the disk is asked: ("wiki", title)
+    for a [[link]], ("local", full path) for a Markdown link to a file or
+    folder in the vault (_target_path). They depend on the text and the
+    note's place alone."""
+    raw = []
     for kind, target in _links(body):
         if kind == "wiki":
+            raw.append(("wiki", target))
+        elif (local := _local_target(target)) and (full := _target_path(root, path, local)):
+            raw.append(("local", full))
+    return raw
+
+
+def _resolve(root: Path, raw: list[tuple[str, str]], suffixes: tuple[str, ...],
+             seen: dict[str, str | None]) -> list[tuple[str, str]]:
+    """A note's `refs` from its links (_raw_refs): where each Markdown link
+    points in the vault (_where), which depends on the folders and READMEs
+    there, not on the note."""
+    refs = []
+    for kind, target in raw:
+        if kind == "wiki":
             refs.append(("wiki", target))
-        elif (local := _local_target(target)) and (where := _note_path(root, path, local, suffixes)):
+        elif where := _where(root, target, suffixes, seen):
             refs.append(("path", where))
     return refs
+
+
+def _refs(root: Path, path: Path, body: str, suffixes: tuple[str, ...]) -> list[tuple[str, str]]:
+    return _resolve(root, _raw_refs(root, path, body), suffixes, {})
 
 
 @dataclass(frozen=True)
@@ -310,6 +360,15 @@ class Vault:
         # its folders' paths and its notes' paths, full and from the top
         # (see _walk).
         self._listings: dict[str, tuple[tuple[int, int] | None, list[str], list[tuple[str, str]]]] = {}
+        # How many walks found a folder added, gone, or with something
+        # added, removed or renamed in it: where a note's Markdown links
+        # point depends on those (a folder, its README), not on the note.
+        self._shape = 0
+        # The notes read, by full path: the file's size and modification
+        # time then, the note, and its links as written (see notes()).
+        self._kept: dict[str, tuple[tuple[int, int], Note, list[tuple[str, str]]]] = {}
+        self._kept_shape = -1  # _shape when the kept notes' links were last looked up
+        self._reading = threading.Lock()
 
     def _paths(self):
         """Every note's path."""
@@ -321,9 +380,11 @@ class Vault:
         folder's listing is kept and read again only once the folder's
         inode or modification time changes, as when a file in it is added,
         removed or renamed, so walking the vault again costs a stat per
-        folder rather than a listing (work item 060)."""
+        folder rather than a listing (work item 060). The `shape` moves when
+        a listing read again differs from the one kept."""
         old, new = self._listings, {}
         now, top = time.time_ns(), len(os.path.join(self.root, ""))
+        moved = False
         todo = [str(self.root)]
         while todo:
             folder = todo.pop()
@@ -333,42 +394,98 @@ class Vault:
                 continue
             fresh = now - st.st_mtime_ns < self._fresh_ns
             key = None if fresh else (st.st_ino, st.st_mtime_ns)
-            listing = old.get(folder)
+            listing = was = old.get(folder)
             if listing is None or key is None or listing[0] != key:
                 try:
                     listing = (key, *self._list(folder, top))
                 except OSError:
                     continue
+                # The listing says whether the folder changed, not its time: a note saved through a
+                # temporary file and a rename moves the time and no name (hill work/181).
+                moved = moved or was is None or was[1:] != listing[1:]
             new[folder] = listing
             todo.extend(reversed(listing[1]))
             yield from listing[2]
+        if moved or old.keys() != new.keys():
+            self._shape += 1
         self._listings = new
 
-    def _list(self, folder: str, top: int) -> tuple[list[str], list[tuple[str, str]]]:
+    def _list(self, folder: str, top: int) -> tuple[list[str], list[tuple[str, str]], list[tuple[str, str]]]:
         """A folder's folders to walk into and its notes, as os.walk sees
         them (a link to a folder isn't walked into), as paths: the notes'
-        full and from the vault's top (`top` characters in)."""
-        dirs, notes = [], []
+        full and from the vault's top (`top` characters in). Then every
+        name in it, hidden ones too, with what it is: a folder, a file, or a
+        link and where it points, which is what a path through the folder
+        depends on (`shape`)."""
+        dirs, notes, names = [], [], []
         with os.scandir(folder) as entries:
             for entry in entries:
-                if entry.name.startswith("."):
-                    continue
                 try:
                     is_dir = entry.is_dir()
+                    kind = "link " + os.readlink(entry.path) if entry.is_symlink() else "folder" if is_dir else "file"
                 except OSError:
-                    is_dir = False
+                    is_dir, kind = False, "?"
+                names.append((entry.name, kind))
+                if entry.name.startswith("."):
+                    continue
                 if is_dir:
                     if entry.name not in self.skip_dirs and not entry.is_symlink():
                         dirs.append(entry.path)
                 elif os.path.splitext(entry.name)[1] in self.suffixes:
                     notes.append((entry.path, entry.path[top:].replace(os.sep, "/")))
-        return sorted(dirs), sorted(notes)
+        return sorted(dirs), sorted(notes), sorted(names)
 
     def notes(self) -> list[Note]:
         """Every note, sorted by title. Hidden files and folders, and
-        dependency and build folders (`skip_dirs`), are skipped."""
-        found = [_load(self.root, path, self.suffixes) for path in self._paths()]
+        dependency and build folders (`skip_dirs`), are skipped.
+
+        A note read once is kept, and read again only once its file's size
+        or modification time changes, or while that time is within the last
+        seconds (`_fresh_ns`: two saves in one tick of the file system's
+        clock leave the same time). So reading a vault again costs a stat
+        per note and the notes that changed (hill work/181). Where a kept
+        note's Markdown links point is looked up again, without reading
+        it, once the vault's `shape` moved: a link to a folder points to its
+        README.
+        A kept note is the same object from one call to the next, so don't
+        change one in place."""
+        with self._reading:
+            paths = [path for path, _ in self._walk()]
+            relink = self._shape != self._kept_shape
+            self._kept_shape = self._shape
+            now, kept, found = time.time_ns(), {}, []
+            seen: dict[str, str | None] = {}  # what this reading has asked the disk of a link's path
+            for path in paths:
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    st = None
+                key = (st.st_size, st.st_mtime_ns) if st is not None else None
+                had = self._kept.get(path)
+                if had is None or key is None or had[0] != key or now - key[1] < self._fresh_ns:
+                    note, raw = _load_raw(self.root, Path(path), self.suffixes, seen)
+                else:
+                    _, note, raw = had
+                    if relink and any(kind == "local" for kind, _ in raw):
+                        refs = _resolve(self.root, raw, self.suffixes, seen)
+                        if refs != note.refs:
+                            note = replace(note, refs=refs)
+                if key is not None:
+                    kept[path] = (key, note, raw)
+                found.append(note)
+            self._kept = kept
         return sorted(found, key=lambda n: (n.title.casefold(), n.relpath))
+
+    @property
+    def shape(self) -> int:
+        """A number that moves when the vault's layout does, as `stamp()`
+        or `notes()` last found it: a folder came or went, or in one a name
+        was added, removed or renamed, turned from a file into a folder, or
+        a link was pointed elsewhere. A note saved again under its name
+        leaves it, however the save was made. While it stays, every path
+        in the vault leads where it did, links followed, so a program can
+        keep what it worked out from paths (hill work/181)."""
+        return self._shape
 
     def stamp(self) -> tuple:
         """What the vault looks like, without reading its notes: their paths,

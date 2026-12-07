@@ -23,12 +23,14 @@ note = vault.create("New idea", "ideas")  # in ideas/; never overwrites a note
 note = vault.rename(note, "Better name")  # renames the file, updates `title:`
 note = vault.update(note, {"status": "done"})  # sets frontmatter fields, one line each
 vault.stamp()                             # changes when notes or folders do
+vault.shape                               # moves when a name or a link does, not when a note is saved
 ```
 
 - **Notes:** `.md` files, unless `Vault` is given other `suffixes=`. A
   `Note` has its `path`, `relpath` (from the vault's top, with `/`),
   `folder`, `title`, `tags`, `refs` (its links in text order; `links` has
-  just the `[[link]]` targets) and `modified` time; `note.body` reads it
+  just the `[[link]]` targets), `modified` time and `meta`, its whole
+  frontmatter as it was read with the note; `note.body` reads it
   from disk. Only `.md` and `.markdown` files are read for frontmatter and
   links (`MARKDOWN`): a file listed under another suffix, such as a screen
   capture, loads plain, its file name as title, no fields or links, and
@@ -51,6 +53,27 @@ vault.stamp()                             # changes when notes or folders do
   again only once its modification time changes (a file added, removed
   or renamed in it), so after the first walk a stamp costs a stat per
   folder and per note, not a listing per folder.
+- **Reading again:** a `Vault` keeps the notes it read, and `notes()`
+  reads a note again only once its file's size or modification time
+  changes (or while that time is within the last two seconds: two saves
+  in one tick of the file system's clock leave the same time). So
+  reading a vault again costs a stat per note and the notes that
+  changed, not every note. Where a kept note's Markdown links point is
+  looked up again, without reading the note, once the vault's `shape`
+  moved, since a link to a folder points to its README. A kept note is
+  the same object
+  from one call to the next: don't change one in place. Not followed: a
+  folder or README that comes or goes inside a hidden or skipped folder,
+  or behind a link to a folder, which the walk doesn't enter; a link to
+  it is looked up again at the next change the walk does see.
+- **Shape:** `vault.shape` is a number that moves when the vault's layout
+  does, as `stamp()` or `notes()` last found it: a folder came or went,
+  or in one a name was added, removed or renamed, turned from a file into
+  a folder, or a link was pointed elsewhere. A note saved again under its
+  name leaves it, also when the save went through a temporary file and a
+  rename, which moves the folder's time and no name. While it stays,
+  every path in the vault leads where it did, links followed, so a
+  program can keep what it worked out from paths.
 - **Modified time:** a numeric `updated_at:` (Unix time), otherwise the
   file's modification time.
 - **Links:** `[[Title]]` links resolve by title (or path). Ordinary links

@@ -189,9 +189,12 @@ filters: [docs/marks.md](docs/marks.md). The `*` of Claude's sessions,
 parking, `:pause`, the record, a crash's `!` and the `&` of a session
 palace didn't start:
 [docs/sessions.md](docs/sessions.md). The Overview in hill-ops's panel,
-its named groups, and what the sync and scan scripts and replica's wake
-reports and digest tell it:
-[docs/overview.md](docs/overview.md).
+its named groups, and what the sync and scan scripts tell it:
+[docs/overview.md](docs/overview.md); replica's wake reports and digest
+there: [docs/replica.md](docs/replica.md). A go asked from outside the
+screen, by a file palace reads or `palace go`: [docs/goes-asked.md](docs/goes-asked.md). A repo stuck on sync an hour or
+more, as a chip in palace's top line that a click merges and pushes:
+[docs/stuck.md](docs/stuck.md).
 
 ## Zoom
 
@@ -291,5 +294,9 @@ this way is in [DESIGN.md](DESIGN.md).
 
 The usability principles and the nightly audit that asks them of each
 day's changes: [docs/audit.md](docs/audit.md).
+
+palace records when its screen stopped answering for 300 ms or more, and
+how long each re-read of the folder took, in a file of its own that
+`audit/stalls.py` reads: [docs/stalls.md](docs/stalls.md).
 
 Work in progress is in [work items](work/README.md), one file each.

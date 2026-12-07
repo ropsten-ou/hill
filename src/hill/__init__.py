@@ -10,6 +10,9 @@ usage: hill [FOLDER]           the notes screen, for FOLDER, else the folder
                                chosen on the first start
        hill --resume [FOLDER]  pick which of hill-ops's instances to start in
        hill --new [FOLDER]     in a new instance
+       palace go ITEM [--by WHO] [--wait SECONDS]
+                               ask the palace running here to give ITEM
+                               its go, and print its answers (work/186)
 
 palace is published as hill, and runs as `hill` or `palace`.
 
@@ -141,6 +144,11 @@ def main() -> None:
         done = args[4] == "--done"
         mirror = args[5] if args[4] == "--mirror" and len(args) > 5 else None
         sys.exit(run_pane(args[1], args[2], args[3], args[4 + done + 2 * bool(mirror):], done=done, mirror=mirror))
+    elif args[:1] == ["go"] and len(args) > 1:
+        # A go asked of the palace running here, from outside its screen (see asked.py).
+        from .asked import main as ask_go
+
+        sys.exit(ask_go(args[1:]))
     elif args == ["_hook"]:
         # A Claude Code hook, in a session palace started (see claude.py).
         from .claude import hook

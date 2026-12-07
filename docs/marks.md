@@ -55,6 +55,12 @@ share an outline, so a status reads without its colour too, in a light
 theme or a narrow font (work/162). Folders count the first six, work in
 progress, by name (*□ 2 waiting*). `doing` has no mark.
 
+In a light theme each colour is a darker shade of its hue, reading at
+4.5:1 on the darkest background palace draws words on there, a chip, so
+on the list and the preview too. On the list's cursor line, which is
+dark blue while the list has the focus, a mark takes its dark theme's
+shade instead (work/170).
+
 A sample is an item whose file name ends in `-sample`
 (`work/001-raised-beds-sample.md`): one made up to show the pattern.
 Its glyph is a grey `◌`, with *sample* at the right (*sample 1❓*, grey too),
@@ -146,7 +152,19 @@ on *due⏳*, to answer them there, and it is no go: `:go` leaves it out.
 Decide's timer names, unless you rule it or hold it first; till then the turn is
 nobody's, so it only may be yours: the same click opens its session and
 says the scan's why, not "your turn", and a closed session doesn't hand
-the selection to it.
+the selection to it. To rule it now with that option, click *rule:
+<option>* above the note in its preview (work item 179): palace asks,
+*Rule 012-x's timed Decide now with “keep it”? Ret yes, Esc no*, and on
+yes ticks the line as the runner would, but as yours: `- [x] Decided
+<day>: <option> (Pierre: "by click in palace"; recommended: <option>)`,
+its question kept, status and `since:` as they were. It commits the item
+alone and pushes it, as a go's claim goes, and leaves it if the other
+machine ticked or ruled it first. With the item's own session live in
+Claude's pane, the ruling is typed there instead, idle only; a session
+palace didn't start (`&`) holds it, and nothing is written. A ruled
+`run next: as written` is the go, as its auto-pick is (scan's
+timed_go). An untimed Decide has no *rule:*, its option being prose, nor
+has a loop item, whose driver runs only on its own tick.
 *pick⏳*, dim, says a timed Decide's time has come and the runner's next
 pass ticks it. An item in a project whose `work/README.md` reads `Mode:
 maintenance since <day>` says *parked*, dim (desk work/184): it waits on

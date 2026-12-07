@@ -252,3 +252,174 @@ def test_a_file_of_another_suffix_loads_plain_its_text_never_fields_or_links(tmp
     assert look.body == shown
     assert notes["work/053-x.md"].refs == [("path", "work/053/look-start.ans")]
     assert vault.graph(list(notes.values())).links_to(look) == [notes["work/053-x.md"]]
+
+
+def _aged(tmp_path):
+    """Set every file and folder's modification time in the past, before a
+    change: a folder's time comes from a clock that may tick only every few
+    milliseconds, so a change in the same tick as the last read wouldn't
+    move it (as in test_stamp_follows_folders_it_has_listed_before)."""
+    for path in [tmp_path, *tmp_path.rglob("*")]:
+        if not path.is_symlink():
+            os.utime(path, ns=(10**18, 10**18))
+
+
+def _keeping(tmp_path, monkeypatch, **options):
+    """A vault that trusts sizes and times at once, as for files that have
+    sat a while, and the texts it parses from here on (not another vault's)."""
+    import mdvault
+    vault = Vault(tmp_path, **options)
+    vault._fresh_ns = 0
+    parsed, counting, real = [], [], mdvault.parse
+    monkeypatch.setattr(mdvault, "parse", lambda text: (parsed.append(text) if counting else None) or real(text))
+    read = vault.notes
+
+    def notes():
+        counting.append(True)
+        try:
+            return read()
+        finally:
+            counting.clear()
+
+    vault.notes = notes
+    return vault, parsed
+
+
+def test_notes_reads_again_only_the_notes_that_changed(tmp_path, monkeypatch):
+    # hill work/181: palace re-read 3,500 notes, 4 seconds, at each change of one.
+    a = write(tmp_path / "a.md", "---\nstatus: open\n---\nSee [[b]].")
+    write(tmp_path / "b.md", "two")
+    write(tmp_path / "project" / "c.md", "three")
+    vault, parsed = _keeping(tmp_path, monkeypatch)
+    _aged(tmp_path)
+    first = vault.notes()
+    assert len(parsed) == 3
+    assert vault.notes() == first and len(parsed) == 3  # nothing changed: nothing read
+    a.write_text("---\nstatus: done\n---\nSee [[b]] and [[c]].")
+    notes = vault.notes()
+    assert len(parsed) == 4
+    assert {n.relpath: n.status for n in notes} == {"a.md": "done", "b.md": "", "project/c.md": ""}
+    assert next(n for n in notes if n.relpath == "a.md").links == ["b", "c"]
+    _aged(tmp_path)
+    assert len(vault.notes()) == 3 and len(parsed) == 5  # a.md's time moved, so it is read: the rest are kept
+    _aged(tmp_path)
+    write(tmp_path / "project" / "d.md", "four")
+    (tmp_path / "b.md").unlink()
+    assert [n.relpath for n in vault.notes()] == ["a.md", "project/c.md", "project/d.md"] and len(parsed) == 6
+    assert vault.notes() == Vault(tmp_path).notes() and len(parsed) == 6
+
+
+def test_a_note_changed_in_the_last_seconds_is_read_again_whatever_its_size_and_time(tmp_path):
+    # Two saves within a tick of the file system's clock leave the same time, and may leave the same size.
+    note = write(tmp_path / "a.md", "---\nstatus: open\n---\n")
+    vault = Vault(tmp_path)
+    assert vault.notes()[0].status == "open"
+    before = note.stat()
+    note.write_text("---\nstatus: done\n---\n")
+    os.utime(note, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert note.stat().st_size == before.st_size
+    assert vault.notes()[0].status == "done"
+
+
+def test_a_kept_notes_links_follow_the_folders_and_readmes_they_point_to(tmp_path, monkeypatch):
+    # A link to a folder is a link to its README, so the same text links elsewhere once the folder has one.
+    home = "[the project](project/) and [a file](project/plan.md)"
+    write(tmp_path / "home.md", home)
+    (tmp_path / "project").mkdir()
+    vault, parsed = _keeping(tmp_path, monkeypatch)
+
+    def refs():
+        notes = vault.notes()
+        assert notes == Vault(tmp_path).notes()  # what a vault that kept nothing reads
+        _aged(tmp_path)  # before the next change
+        return next(n for n in notes if n.relpath == "home.md").refs
+
+    _aged(tmp_path)
+    assert refs() == [("path", "project/plan.md")]
+    write(tmp_path / "project" / "README.md", "the project")
+    assert refs() == [("path", "project/README.md"), ("path", "project/plan.md")]
+    (tmp_path / "project" / "README.md").rename(tmp_path / "project" / "index.md")
+    assert refs() == [("path", "project/index.md"), ("path", "project/plan.md")]
+    (tmp_path / "project" / "index.md").unlink()
+    (tmp_path / "project").rmdir()
+    assert refs() == [("path", "project/plan.md")]
+    (tmp_path / "project").symlink_to(tmp_path)  # a link to a folder: not walked into, but a folder to a link
+    write(tmp_path / "README.md", "the top")
+    assert refs() == [("path", "project/README.md"), ("path", "project/plan.md")]
+    # home.md itself was read once in all that; the README was, again, under its new name.
+    assert parsed.count(home) == 1 and parsed.count("the project") == 2
+
+
+def test_a_note_saved_again_under_its_name_leaves_the_kept_links_alone(tmp_path, monkeypatch):
+    # hill work/181: a save through a temporary file and a rename moves the folder's time and no name in
+    # it; every kept note's links were asked of the disk again for it, 70 ms of a reload at 3,500 notes.
+    import mdvault
+    write(tmp_path / "home.md", "[the project](project/) and [a file](project/plan.md)")
+    plan = write(tmp_path / "project" / "plan.md", "one")
+    vault, _parsed = _keeping(tmp_path, monkeypatch)
+    asked, where = [], mdvault._where
+    monkeypatch.setattr(mdvault, "_where", lambda root, full, *rest: asked.append(full) or where(root, full, *rest))
+    _aged(tmp_path)
+    vault.notes()
+    _aged(tmp_path)
+    asked.clear()
+    saved = tmp_path / "project" / "plan.md.saving"
+    saved.write_text("two")
+    os.replace(saved, plan)
+    notes = vault.notes()
+    assert next(n for n in notes if n.relpath == "project/plan.md").body == "two"
+    assert asked == []
+    assert notes == Vault(tmp_path).notes()
+
+
+def test_the_shape_moves_with_a_name_or_a_link_not_with_a_save(tmp_path, monkeypatch):
+    # What palace keeps from paths (where each leads, links followed) holds while the shape does.
+    write(tmp_path / "home.md", "[the project](project/)")
+    write(tmp_path / "here" / "README.md", "here")
+    write(tmp_path / "there" / "index.md", "there")
+    (tmp_path / "project").symlink_to(tmp_path / "here")
+    vault, _parsed = _keeping(tmp_path, monkeypatch)
+
+    def read():
+        notes = vault.notes()
+        assert notes == Vault(tmp_path).notes()
+        _aged(tmp_path)  # before the next change
+        return vault.shape, next(n for n in notes if n.relpath == "home.md").refs
+
+    _aged(tmp_path)
+    shape, refs = read()
+    assert refs == [("path", "project/README.md")]
+    assert read() == (shape, refs)  # nothing changed
+    (tmp_path / "home.md").write_text("[the project](project/) again")
+    saved = tmp_path / "here" / "README.md.saving"
+    saved.write_text("here, saved again")
+    os.replace(saved, tmp_path / "here" / "README.md")
+    assert read() == (shape, refs)  # two saves: every name is where it was
+    (tmp_path / "project").unlink()
+    (tmp_path / "project").symlink_to(tmp_path / "there")  # the same name, a link still, to another folder
+    moved, refs = read()
+    assert moved != shape and refs == [("path", "project/index.md")]
+    write(tmp_path / "there" / "new.md", "a new note")
+    assert read()[0] != moved
+
+
+def test_kept_notes_match_a_fresh_read_through_changes_of_every_kind(tmp_path, monkeypatch):
+    vault, _parsed = _keeping(tmp_path, monkeypatch, suffixes=(".md", ".ans"))
+
+    def same():
+        assert vault.notes() == Vault(tmp_path, suffixes=(".md", ".ans")).notes()
+        _aged(tmp_path)  # before the next change
+
+    write(tmp_path / "Home.md", "---\ntitle: Home\ntags: [x]\n---\n[[garden]] [work](garden/work/) [shot](garden/look.ans)")
+    write(tmp_path / "garden" / "README.md", "---\nstatus: waiting\nsince: 2026-12-01\n---\n## Before\n- [ ] Decide: x\n")
+    same()
+    for change in (lambda: write(tmp_path / "garden" / "work" / "README.md", "items"),
+                   lambda: write(tmp_path / "garden" / "look.ans", "\x1b[1mscreen"),
+                   lambda: write(tmp_path / "garden" / "README.md", "---\nstatus: done\n---\n"),
+                   lambda: (tmp_path / "garden" / "work" / "README.md").unlink(),
+                   lambda: (tmp_path / "garden").rename(tmp_path / "orchard"),
+                   lambda: (tmp_path / "garden").symlink_to(tmp_path / "orchard"),
+                   lambda: write(tmp_path / "orchard" / "work" / "index.md", "items again"),
+                   lambda: (tmp_path / "Home.md").unlink()):
+        change()
+        same()

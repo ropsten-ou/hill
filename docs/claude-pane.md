@@ -14,9 +14,11 @@ last; or that it starts a new one. Type a question and Ret, or Ret
 alone, and it becomes `claude` on that session, in the note's project,
 as in micro, with your Claude Code settings and the project's
 `CLAUDE.md`: all of Claude Code, its slash commands, plan mode,
-permission modes and status line included, with its own keys. A new
-session's id is written to the item's `session:` before Claude starts,
-for `claude --resume`, and again after `/clear`. Each session is named
+permission modes and status line included, with its own keys. A
+session's id is written to the item's `session:`, for `claude --resume`,
+at its first question (after `/clear` too), not when it starts: a
+session started and left without a question leaves the item naming the
+last session that asked something (work/168). Each session is named
 after its project and item (`claude --name garden/056`), or, for the
 project's session, which is its desk, `garden/desk` (work/141; a session
 resumed keeps the name it started with), so another session's
@@ -48,9 +50,13 @@ second or two before Claude's hooks say it has started.
 On an item waiting on your go (*go* or *due⏳* in the list, read at
 Ret), "go" typed at the offer is a go, as `:go`'s ([Your
 go](overview.md#your-go)): *It waits for your go: claiming it (a fetch
-first)…*, the item turns `doing` and is pushed, then Claude starts. While it
-claims, the pane is kept, as once Claude starts, if you select another
-note, and Ctrl-C waits, so a claim is never left half made.
+first; Ctrl-C waits)…*, the item turns `doing` and is pushed, then Claude
+starts. While it claims, the pane is kept, as once Claude starts, if you
+select another note, and Ctrl-C waits, so a claim is never left half
+made: a Ctrl-C meanwhile says *Still claiming: it can't be left half
+made*, and the claim's git, started outside the terminal's Ctrl-C, goes
+on (work/172). The check of origin before an unclaimed start waits the
+same way.
 Where the other machine gave its go first, it says *Not started: the
 other machine gave its go first; left alone* and offers the session
 again; so it does when the claim can't be made. Any other question, or
@@ -64,6 +70,15 @@ way (*It is open: claiming it…*), since a go is often given in words
 before an item is made ready (one was built on both machines that
 way); a question on it starts at once, with no fetch, as planning
 an open item is its session's work (work/134).
+
+`:work`, a go's start and a click on *due⏳* or *go* take the focus to
+the session's pane once its program says which pane it runs in. Past 5
+seconds with no word, palace says why and what to do (work/175): *Claude's
+pane didn't start: hill-ops's strip reconnected meanwhile; select the item
+again*, as the pane may never have been asked for; *its program never
+ran; select the item again, or :restart all if it keeps happening*, as
+the program writes its entry first; or *its program has no tmux pane;
+:restart all*.
 
 A go typed into a session already running is a go too, by hand or by
 the mod's next-step button, which sends "go": palace's
@@ -144,7 +159,9 @@ the pane shows the same one after; they end with hill-ops.
 
 Each session palace starts loads hill's mod (`claude --plugin-dir`,
 `src/hill/mod`): above the prompt it shows the item on one line, its
-status in its mark's colour, a button while Claude is idle (a click
+status after its glyph, both in its mark's colour (the list's glyphs,
+[marks](marks.md), and `●` for doing, which has none there; hill
+work/162), a button while Claude is idle (a click
 shows the seven statuses as chips under it, each in its mark's colour,
 and a click on one sets it, as Space `t` does; a click on the status
 again puts them away), its open decisions (❓), a button in a session
@@ -158,10 +175,16 @@ of buttons: with something to commit in the item's repo (`git status`,
 read each 20 s and after each turn), *to commit:* and a *commit and
 push* button, which says that, and a *wrap* button, which runs `/wrap`
 as if you typed it; with nothing to commit but commits to push, *to
-push:* and *wrap*; and last, always, a *clear* button, which runs
-`/clear` as if you typed it, alone after a wrap, when a `/clear` most
-often comes (the audit counts a press `by button`, hill work/167); or
-that a desk session is on no work item; it refuses `git add -A`, `.`
+push:* and *wrap*; then, always, a *what's next* button, which says
+that (hill work/184); and last a *clear* button, which runs
+`/clear` as if you typed it; after a wrap these two are the row, and
+that's when a `/clear` most often comes (the audit counts a press `by button`, hill work/167). A
+press on the next step, on *commit and push* or on *what's next* passes Claude Code its
+`consent`, the button's words, so the turn reads as yours, as it is
+(hill work/178); or
+that a desk session is on no work item, with a *what's next* button
+on the line under it while Claude is idle, the desk band's only one
+(hill work/184); it refuses `git add -A`, `.`
 or `-u` and `git commit -a`, saying to stage by path, since they sweep
 up changes that aren't the session's, such as a `session:` line; and
 it adds `/select`. A broken mod loses only these, and its guard lets

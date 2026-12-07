@@ -61,6 +61,10 @@ the Mac's (its tally carries them as `checks`, beside `picks`), in
 `checks/` beside the audit log, where they outlive the logs; a night
 with changes writes their judgments to `audits/<day>/checks.json` and a
 line of each into the log's `checks` (work/157).
+`audit/gaps.py` reads the same logs for a use undone at once (tally's
+`reversed`): the gap from the first run's last notch to the undoing
+run's first, from hill-ops's `ms` and `last_ms`, and each run's notches,
+by part, to tell a wheel overshoot from a look back (work/173).
 A part of the principles, [usability-marks.md](usability-marks.md), has a table of every mark palace draws, with
 what you'd expect a click on it to do, what a click does now and how
 many steps it takes, which the audit grades whether or not anyone

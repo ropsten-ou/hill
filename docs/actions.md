@@ -41,6 +41,7 @@ names something palace no longer has without marking it retired.
 | show all notes again | `clear_filter` |
 | only work items in progress, or with a status | `work`, `:status` |
 | the done items the list hides, from the top line's *N done hidden* (work/165) | `show_hidden` |
+| merge origin into a repo stuck on sync and push it, from its chip in the top line (work/169) | `sync_fix` |
 | select a note by its path | `:select` |
 | set an item's status | `:set-status`, `set_status` |
 | zoom on the ticked projects | `zoom`, `:zoom` |
@@ -66,9 +67,13 @@ names something palace no longer has without marking it retired.
 | why a job is dead | `job_why` |
 | start a dead job again | `job_start` |
 | select a desk row's item | `desk_pick` |
+| rule an item's timed Decide with its option | `decide_pick` |
 | select a session's own item, from Claude's band | `select` |
 | pause the sessions | `:pause` |
 | read replica's report | `read_replica_report` |
+| select a replica row's item, the row dimmed | `pick_replica_row` |
+| show the last replica reports read again | `:replica` |
+| put away what `:replica` showed | `put_replica_away` |
 | sessions a go all starts at once | `palace claude.goes_at_once` |
 | park a session after | `palace claude.park_after` |
 | restart when idle after | `palace restart.idle_after` |

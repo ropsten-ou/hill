@@ -30,6 +30,10 @@ asked = {}
 async def pilot(p):
     app = p.app
     await p.pause()
+    if mode == "start":  # a palace started after one that quit or restarted
+        asked["at"] = time.monotonic()
+        app.exit()
+        return
     if mode == "scan":
         notes = app.get_screen_notes()
         notes.run_worker(notes._rescan, thread=True, group="git", exit_on_error=False)
@@ -66,6 +70,10 @@ app.run(headless=True, auto_pilot=pilot)
 print(json.dumps({"took": time.monotonic() - asked["at"], "code": app.return_code, "reported": reported}))
 """
 
+QUIT = "sync stopped: palace quit, before it finished: some repos may not be pulled or pushed"
+RESTARTED = "sync stopped: palace restarted, before it finished: some repos may not be pulled or pushed"
+"""What palace says of a sync it stopped (work/174, Pierre's pick (b))."""
+
 SCRIPT = "#!/bin/sh\necho ran >> \"$PALACE_VAULT/runs\"\nsleep 20 &\necho $! > \"$PALACE_VAULT/pid\"\nwait\n"
 
 
@@ -92,6 +100,7 @@ def vault(tmp_path, monkeypatch):
 
 
 def run(vault, mode):
+    (vault / "pid").unlink(missing_ok=True)  # a run's own, not the last run's
     try:
         done = subprocess.run([sys.executable, "-c", DRIVER, mode], capture_output=True, text=True, timeout=60)
     finally:
@@ -107,7 +116,7 @@ def run(vault, mode):
 def test_quit_stops_a_running_script_at_once(vault, mode):
     result = run(vault, mode)
     assert result["took"] < 3
-    assert result["reported"] == (["sync stopped: palace quit"] if mode == "quit" else [])
+    assert result["reported"] == ([QUIT] if mode == "quit" else [])
 
 
 @pytest.mark.parametrize("mode, code", [("restart", 76), ("restart-pending", 75)])
@@ -115,14 +124,25 @@ def test_restart_stops_a_running_sync_and_comes_back_with_its_code(vault, mode, 
     result = run(vault, mode)
     assert result["took"] < 3
     assert result["code"] == code
-    assert result["reported"] == ["sync stopped: palace restarted"]
+    assert result["reported"] == [RESTARTED]
+
+
+def test_after_restart_all_the_palace_that_starts_says_the_sync_stopped_once(vault):
+    """`:restart all` ends hill-ops with palace, so the strip that heard of the
+    stopped sync has gone: the palace that starts says it once (work/174). A
+    plain restart keeps the strip, which said it already."""
+    assert run(vault, "restart")["reported"] == [RESTARTED]
+    assert run(vault, "start")["reported"] == [RESTARTED]
+    assert run(vault, "start")["reported"] == []
+    assert run(vault, "restart-pending")["reported"] == [RESTARTED]
+    assert run(vault, "start")["reported"] == []
 
 
 def test_a_second_sync_while_one_runs_starts_nothing(vault):
     started = time.monotonic()
     result = run(vault, "twice")
     assert result["took"] < 3 and time.monotonic() - started < 15
-    assert result["reported"] == ["sync stopped: palace quit"]
+    assert result["reported"] == [QUIT]
     assert (vault / "runs").read_text() == "ran\n"
 
 

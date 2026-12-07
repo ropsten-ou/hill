@@ -33,7 +33,7 @@ def test_a_retired_name_is_never_offered():
 
 COMMAND_KEYS = {
     "new": "n", "rename": "r", "edit": "e", "search": None, "status": "w", "select": None, "set-status": None,
-    "work": None, "go": None, "resume": None, "sync": None, "scan": None, "map": "m", "home": "h", "here": "g",
+    "work": None, "replica": None, "go": None, "resume": None, "sync": None, "scan": None, "map": "m", "home": "h", "here": "g",
     "zoom": "z", "tick": "t", "calendar": "c", "preview": "p", "frontmatter": None, "full": "f", "settings": ",",
     "shell": "!", "restart": None, "pause": None, "quit": "q",
 }
@@ -57,7 +57,7 @@ def test_a_command_with_an_argument_names_none(line):
     ("tick", "t"),  # a project's box
     ("edit", "e"),  # the preview's hint
     ("open_session", None), ("toggle_node", None), ("select_cursor", None), ("job_why", None),
-    ("desk_pick", None), ("work_next", None), ("job_start", None), ("go_all", None),
+    ("desk_pick", None), ("decide_pick", None), ("work_next", None), ("job_start", None), ("go_all", None),
     ("read_replica_report", None), ("go_overview", None),
 ])
 def test_a_click_names_its_key_or_none(name, key):
