@@ -55,6 +55,30 @@ def test_a_blocked_loop_leaves_a_stall_line_that_says_how_long_and_in_what(tmp_p
     assert not recorder.watching
 
 
+def test_a_stall_still_going_at_stop_is_never_written_after_the_stop_line(tmp_path, monkeypatch):
+    # work/187: a watch kept past stop()'s join (a loaded runner) used to write the stall it was
+    # in once the loop, closing, answered its ping: after `stop`. A sample slowed past the join
+    # stands for that runner.
+    path = tmp_path / "state" / stalls.FILE
+    recorder = stalls.Recorder(path, "abc1234", stall=0.05, ping=0.01, sample=0.1)
+    sample = stalls.Recorder._sample
+    monkeypatch.setattr(stalls.Recorder, "_sample", lambda self, since: (time.sleep(0.6), sample(self, since))[1])
+    watch = []
+
+    async def go():
+        recorder.start(asyncio.get_running_loop())
+        watch.append(recorder._thread)
+        await asyncio.sleep(0.05)
+        _blocker(0.2)  # a stall the watch is sampling when stop() comes, in the same turn of the loop
+        recorder.stop()
+
+    asyncio.run(go())
+    watch[0].join(timeout=5)
+    assert not watch[0].is_alive()
+    events = [line["event"] for line in lines(path)]
+    assert events[0] == "start" and events[-1] == "stop", events
+
+
 def test_a_loop_that_answers_leaves_no_stall_line(tmp_path):
     # The threshold is far above anything a loaded machine adds, so this can't flake red.
     async def body():

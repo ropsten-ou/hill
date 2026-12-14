@@ -219,3 +219,48 @@ Not a confirm on the screen: nobody is there when the phone asks. Not
 the strip's keystrokes: they land in a screen Pierre may be using, need
 the socket, the strip's state and pane ids, and answer nothing a caller
 can read.
+
+**2026-12-07 · The ticks are the machine's.** Each hill-ops instance kept
+its own ticks, with its zoom, as 2026-10-07 had it: "another hill's
+work, or yesterday's, mustn't come in". That was about `z` zooming on
+the projects selected in a session; ticks came 2026-10-10, and since
+work/152 they name the projects you are on, for `:go all` and the dim
+names too. On 12-07 two palaces had run at once in two instances, a
+logout ended both in the same second, and the restart resumed the one
+with fewer ticks: 18e9's 17 were never shown again (work/188). So the
+ticks are one set for the machine, in palace's state folder, read and
+written by every palace on it; a tick goes on the file as it is then,
+and the poll follows a palace beside it. `recent`, `zoom_on` and the
+projects open in the zoom stay in the instance, which narrows the
+10-07 ruling to them. Not a new instance seeded from the last one's
+ticks: 12-07's was a resume, not a new one, and it would keep the
+instance path and add a rule (Pierre, 2026-12-07, "go with 188 as
+decided", recommended). Not shared between machines.
+
+**2026-12-07 · A your-turn row is drawn from the item.** replica's
+change reports and its digest name items as your turn, and the Overview
+drew each with a ⏳ of its own, in waiting's colour. The list's ⏳ also
+ends run⏳, check⏳ and loop⏳, which aren't yours, and on 12-07 about one
+such row in four named an item the list no longer marked as yours: 7 of
+23 in the last 20 reports, 4 of the digest's 19 (finding 2026-11-15-02,
+work/189). So the row starts as the Overview's item lines do, with its
+session's ★ and its status's glyph, and ends with the mark the list draws
+for it now: one helper (`turn_text`) draws both. The report says which
+items to show; the mark is never its word. Not a fixed *due⏳*: a second
+copy of the list's style, wrong on those rows (Pierre, 2026-12-07, "go
+with live", recommended). It reads nothing of replica's files, so the
+mark stays when parker writes the reports (replica 046, stage 8).
+
+**2026-12-12 · The phone ticks by writing the file, not by asking.** A
+go asked from the phone is a request palace takes (12-04), since a go
+starts a session and wants a palace to give it. A tick is only the
+machine's `ticks.json`, which the phone's filter and its push read with
+no palace running, so a request would lapse then and the tap do nothing.
+parker's cards writes the file itself, on the ticks as it holds them, as
+a second palace would, and a running palace shows it within a poll. The
+cost is a second copy of which projects tick together (`one_project`,
+`tick_groups`); `tests/test_outside_readers.py` holds the two equal. Not
+a `palace tick` command for the phone to run: the shim builds a checkout
+on each new commit of hill or hill-ops, and a tap can't wait on that
+(Pierre, 2026-12-12: "a tick/untick (or similar) button the same way
+that we have show/hide", parker work/035).

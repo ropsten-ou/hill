@@ -124,7 +124,7 @@ class Recorder:
         self.max_bytes = max_bytes
         self.dropped = 0
         """Lines that couldn't be written."""
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # stop() and a stall's write hold it, and write() inside them
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._screen: int | None = None
@@ -169,7 +169,8 @@ class Recorder:
         if self._thread is None:
             return
         thread, self._thread = self._thread, None
-        self._stop.set()
+        with self._lock:  # a stall being written ends first; one after it isn't written
+            self._stop.set()
         if thread is not threading.current_thread():
             thread.join(timeout=2 * max(self.ping, self.sample))
         self.write("stop", dropped=self.dropped)
@@ -204,5 +205,8 @@ class Recorder:
                     return
                 if len(samples) < SAMPLES:
                     samples.append(self._sample(sent))
-            self.write("stall", ms=round((time.monotonic() - sent) * 1000), late_ms=max(0, round(late * 1000)),
-                       samples=samples)
+            with self._lock:
+                if self._stop.is_set():  # kept past stop()'s join, as a loaded machine can (work/187)
+                    return
+                self.write("stall", ms=round((time.monotonic() - sent) * 1000), late_ms=max(0, round(late * 1000)),
+                           samples=samples)

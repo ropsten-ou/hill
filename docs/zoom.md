@@ -53,6 +53,19 @@ folder, *zoomed on 0*, or the whole list with nothing above a line. Changing
 List → Zoom on ticks the last projects again, in place of those ticked.
 A search, a day or `w` looks in the whole folder while zoomed.
 
+The ticks are the machine's: one set, in palace's state folder
+(`ticks.json`), which every palace on it shows and changes. So two
+palaces running at once in two hill-ops instances show the same ticks, a
+tick in one showing in the other within a poll (2 seconds), and a palace
+resumed on an older instance, or started with `hill --new`, shows them
+too. A tick is made on the ticks as the file holds them then, so it never
+takes back one made beside it. The phone ticks too: a Tick or Untick on
+parker's cards writes the same file by the same rule, a group together
+(parker work/035), and shows here within a poll; the folders stay as they
+are, since only a tick made here opens or closes one. What stays in the hill-ops instance:
+whether `z` zoomed, the projects open in the zoom and the projects you
+last selected notes in. Each machine keeps a set of its own (work/188).
+
 hill-ops's Overview zooms with the list, in the same style: only the
 zoomed projects' lines, its line under the list saying *zoomed on 3*, or those first,
 then a line across the panel and the rest. A work item's project is the

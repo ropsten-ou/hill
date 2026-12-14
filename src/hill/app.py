@@ -435,7 +435,9 @@ def project_of(relpath: str | None, root: Path) -> str | None:
 def one_project(a: str, b: str) -> bool:
     """Whether two projects count as one, by their names: the same but for
     their last `-part` (zinc-mcp, zinc-desk), or one is the other
-    plus `-something` (atlas, atlas-overlay)."""
+    plus `-something` (atlas, atlas-overlay). parker's cards has a copy, with
+    tick_groups', for the phone's Tick: tests/test_outside_readers.py holds
+    them equal."""
     if a == b or a.startswith(b + "-") or b.startswith(a + "-"):
         return True
     return "-" in a and "-" in b and a.rpartition("-")[0] == b.rpartition("-")[0]
@@ -483,15 +485,18 @@ def _read_label() -> list[str]:
     return [p for p in label if isinstance(p, str)] if isinstance(label, list) else []
 
 
-SESSION_FILE = "palace-session.json"
+SESSION_FILE = "palace-session.json"  # `zoom_on` is read outside hill: docs/state-files.md (work/190)
 
 
 def _session_file() -> Path | None:
     """Where palace keeps what it did in this hill-ops instance: in its
     folder ($HILL_INSTANCE), which lasts as long as the instance, so the
-    zoom survives palace, hill-ops and the Mac restarting, and another
-    instance never sees it. In hill-ops's folder for the session ($HILL_RUN)
-    without an instance."""
+    projects selected in it, whether `z` zoomed and the projects open in the
+    zoom survive palace, hill-ops and the Mac restarting, and another
+    instance never sees them. In hill-ops's folder for the session
+    ($HILL_RUN) without an instance. The ticks aren't kept here but in
+    TICKS_FILE, one set for the machine (work/188); a `ticks` left here
+    from before 2026-12-07 only seeds that file, once."""
     if (instance := _instance()) is not None:
         return instance / SESSION_FILE
     return Path(run) / SESSION_FILE if (run := os.environ.get("HILL_RUN")) else None
@@ -522,6 +527,60 @@ def _write_session(session: dict) -> None:
         new.replace(path)
     except OSError:
         pass  # z zooms on what this palace saw, as outside hill-ops
+
+
+TICKS_FILE = "ticks.json"
+"""The projects ticked into the zoom, by group, in palace's state folder:
+one set for the machine, which every palace on it reads and writes, so two
+palaces at once, or one resumed on an older hill-ops instance, show the
+same ticks (work/188). Read outside hill, and since parker work/035 written
+there too (parker's cards: the phone's filter and its Tick): a move or a
+change of shape goes with its reader and writer, docs/state-files.md
+(work/190)."""
+
+
+def _ticks_file() -> Path:
+    return state_home() / TICKS_FILE
+
+
+def _read_ticks() -> tuple[list[list[str]] | None, tuple | None]:
+    """The ticks TICKS_FILE holds, None without the file (or one that
+    isn't a list of groups), and its stamp, which changes with every write:
+    a write replaces the file, so the stamp has its inode."""
+    try:
+        with _ticks_file().open() as f:
+            stat = os.fstat(f.fileno())
+            text = f.read()
+    except OSError:
+        return None, None
+    try:
+        ticks = _groups(json.loads(text))
+    except ValueError:
+        ticks = None
+    return ticks, (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+
+
+def _ticks_stamp() -> tuple | None:
+    try:
+        stat = _ticks_file().stat()
+    except OSError:
+        return None
+    return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+def _write_ticks(ticks: list[list[str]]) -> tuple | None:
+    """Write the ticks to TICKS_FILE, whole, by rename; its new stamp, or
+    None if it couldn't be written (then the ticks last as long as this
+    palace)."""
+    path = _ticks_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        new = path.with_name(f".{path.name}.{os.getpid()}")
+        new.write_text(json.dumps(ticks))
+        new.replace(path)
+    except OSError:
+        return None
+    return _ticks_stamp()
 
 
 def _write_label(projects: list[str]) -> None:
@@ -890,10 +949,12 @@ DIGEST = ":replica-digest"
 standing view of what could close, what's stalled and what's yours: no
 note's, as REPLICA. Its rows are DIGEST_ROW and their place."""
 DIGEST_ROW = "digest:"
-DIGEST_LISTS = {"close": " ◎ ", "stalled": " ⏸ ", "diminishing": " ↘ ", "pierre": " ⏳ ", "next": " → "}
+DIGEST_LISTS = {"close": " ◎ ", "stalled": " ⏸ ", "diminishing": " ↘ ", "pierre": "", "next": " → "}
 """A digest's lists the group shows as rows, in this order, with their
-marks; `next` from the report's own `next` field (replica 025). `handoff`
-is counted in the heading only: its items are in another list already."""
+marks; `next` from the report's own `next` field (replica 025). `pierre`,
+your turn, has none of its own: its rows start and end as the list draws
+the item (NotesScreen.turn_row, work/189). `handoff` is counted in the
+heading only: its items are in another list already."""
 DIGEST_RESET = f"{DIGEST_ROW}reset:"
 """The ids of a digest's reset rows (work/158), first in its group, by
 place: a held limit reset to press or plan, from the digest's `reset`
@@ -1858,7 +1919,11 @@ class NotesScreen(Screen):
         (RECENT_PROJECTS); the first ones label hill-ops's instance."""
         self.ticks: list[list[str]] = []
         """The projects ticked into the zoom, by group (tick_groups), in the
-        order they were ticked, kept for the hill-ops instance."""
+        order they were ticked, as TICKS_FILE held them last, one set for
+        the machine (work/188)."""
+        self.ticks_stamp: tuple | None = None
+        """TICKS_FILE's stamp when palace last read or wrote it, for the
+        poll to follow a palace beside this one."""
         self.zoom_on = False
         """Whether `z` zoomed the list, kept with the ticks; only `z` changes
         it, so a zoom with nothing ticked stays on."""
@@ -1953,9 +2018,17 @@ class NotesScreen(Screen):
         # Until 2026-10-10 the session kept only the zoom, which was the ticks,
         # and until 2026-10-28 whether it was on was whether it kept a zoom.
         zoom = _groups(session.get("zoom"))
-        self.ticks = _groups(session.get("ticks")) or zoom or []
+        kept = _groups(session.get("ticks")) or zoom or []
         on = session.get("zoom_on")
-        self.zoom_on = on if isinstance(on, bool) else bool(zoom) and bool(self.ticks)
+        self.zoom_on = on if isinstance(on, bool) else bool(zoom) and bool(kept)
+        # The ticks are the machine's; the first palace to start without
+        # them seeds them with its instance's, kept there until 2026-12-07.
+        # An instance with none writes nothing: the file waits for one that
+        # has some, or for the first tick.
+        ticks, self.ticks_stamp = _read_ticks()
+        if ticks is None:
+            ticks, self.ticks_stamp = kept, _write_ticks(kept) if kept else None
+        self.ticks = ticks
         opened = session.get("open")
         self.zoom_open = [p for p in opened if isinstance(p, str)] if isinstance(opened, list) else []
         if self.vault.root.is_dir():
@@ -1988,6 +2061,30 @@ class NotesScreen(Screen):
         stamp = self.vault.stamp() if self.vault.root.is_dir() else None
         if stamp != self.vault_stamp:
             self.app.call_from_thread(self._changed_outside, stamp)
+        if _ticks_stamp() not in (self.ticks_stamp, None):
+            ticks, ticks_stamp = _read_ticks()
+            if ticks is not None:
+                self.app.call_from_thread(self._ticked_outside, ticks, ticks_stamp)
+
+    def _ticked_outside(self, ticks: list[list[str]], stamp: tuple | None) -> None:
+        """Another palace on this machine ticked or unticked: show its ticks."""
+        if stamp == self.ticks_stamp:  # read meanwhile
+            return
+        self.ticks_stamp = stamp
+        if ticks != self.ticks:
+            self.ticks = ticks
+            self.rebuild()
+
+    def change_ticks(self, change: Callable[[list[list[str]]], list[list[str]]]) -> list[list[str]]:
+        """Apply `change` to the ticks as TICKS_FILE holds them now, which
+        another palace may have changed since this one read them, and write
+        them back (work/188); the ticks it changed."""
+        ticks, _ = _read_ticks()
+        before = self.ticks if ticks is None else ticks
+        self.ticks = change(before)
+        if self.ticks != before or ticks is None:
+            self.ticks_stamp = _write_ticks(self.ticks)
+        return before
 
     def _changed_outside(self, stamp: tuple | None) -> None:
         if stamp == self.vault_stamp:  # read meanwhile
@@ -3259,13 +3356,11 @@ class NotesScreen(Screen):
         waiting = self.app.sessions.get(key) in ("idle", "asks")
         return (0 if waiting else 1), (since if since is not None else float("inf"))
 
-    def overview_line(self, reason: str, note: Note, styles: dict[str, str]) -> dict:
-        """The Overview's line for a work item: as in the list, STAR for its
-        session, then its status's glyph (a blank for each that isn't there), then its
-        project, number and title, and its marks."""
+    def item_lead(self, note: Note, styles: dict[str, str], reason: str = "") -> list[list[str]]:
+        """The start of the Overview's line for a work item, three cells:
+        STAR for its session (else APART for a hold, else its parked mark,
+        else a blank), then its status's glyph in its colour, or a blank."""
         mark = self.mark(note)
-        project, _, _ = note.relpath.partition("/work/")
-        number = WORK_ITEM.search(note.relpath).group(1)
         session = self.app.sessions.get(str(note.path))
         held = self.held_items().get(note.path)
         star = [STAR, f"bold {styles['waiting']}" if session == "asks" else "bold" if session == "answering"
@@ -3273,24 +3368,57 @@ class NotesScreen(Screen):
             [APART, str(self.apart_mark(held).style)] if held is not None else \
             [parked, "bold dim" if reason in ("cut", "paused") else "bold"] \
             if (parked := self.app.parked_mark(str(note.path))) else [" ", ""]
-        text = [star, [f"{GLYPHS[mark]} " if mark else "  ", styles[mark] if mark else ""], [f"{project} {number} ", "dim"],
-                [note.title, ""]]
+        return [star, [f"{GLYPHS[mark]} " if mark else "  ", styles[mark] if mark else ""]]
+
+    def turn_text(self, note: Note, styles: dict[str, str]) -> list[list[str]]:
+        """Whose turn the scan says the item is, as the list marks it, each
+        part with its leading space: *due⏳* or *go* in ready's style when
+        it's yours, *decide N❓*, *veto 15:45⌛*, *parked*, 🤍, a machine's
+        *run⏳* dim, or nothing (scan_mark). The Overview's item lines and
+        replica's your-turn rows (work/189) draw it, so the two can't
+        disagree."""
+        scanned = self.scan_mark(note)
+        if scanned == "due":
+            return [[" due", styles["ready"]], [SCAN_MARKS[scanned], ""]]
+        if scanned == "go":
+            return [[" go", styles["ready"]]]
+        if scanned == "decide":
+            decides = self.decisions_of(note)
+            return [[f" decide {decides}{DECIDE}", styles["ready"]]] if decides else []
+        if scanned == "veto":
+            return [[f" veto {self.veto_at(note)}{WAITS}", styles["waiting"]]]
+        if scanned == "parked":
+            return [[" parked", "dim italic"]]
+        if scanned in SCAN_MARKS:
+            return [[f" {SCAN_MARKS[scanned]}", ""]]
+        if scanned:
+            return [[f" {scanned}", "dim"], [MACHINE_GLASS, "dim"]]
+        return []
+
+    def turn_row(self, note: Note | None, picked: bool, styles: dict[str, str]) -> tuple[list, list]:
+        """A replica row's start and end for an item it names as your turn
+        (work/189): item_lead and turn_text of the item, so the row says
+        what the list says of it now, whatever replica's report said; all
+        dim once picked. For an item palace can't read, a blank lead and
+        no mark."""
+        if note is None:
+            return [["   ", ""]], []
+        lead, end = self.item_lead(note, styles), self.turn_text(note, styles)
+        if picked:
+            lead, end = [[text, "dim"] for text, _ in lead], [[text, "dim"] for text, _ in end]
+        return lead, end
+
+    def overview_line(self, reason: str, note: Note, styles: dict[str, str]) -> dict:
+        """The Overview's line for a work item: as in the list, STAR for its
+        session, then its status's glyph (a blank for each that isn't there), then its
+        project, number and title, and its marks."""
+        project, _, _ = note.relpath.partition("/work/")
+        number = WORK_ITEM.search(note.relpath).group(1)
+        session = self.app.sessions.get(str(note.path))
+        text = [*self.item_lead(note, styles, reason), [f"{project} {number} ", "dim"], [note.title, ""]]
         decides = self.decisions_of(note)
-        if (scanned := self.scan_mark(note)) == "due":
-            text += [[" due", styles["ready"]], [SCAN_MARKS[scanned], ""]]
-        elif scanned == "go":
-            text.append([" go", styles["ready"]])
-        elif scanned == "decide":
-            if decides:
-                text.append([f" decide {decides}{DECIDE}", styles["ready"]])
-        elif scanned == "veto":
-            text.append([f" veto {self.veto_at(note)}{WAITS}", styles["waiting"]])
-        elif scanned == "parked":
-            text.append([" parked", "dim italic"])
-        elif scanned in SCAN_MARKS:
-            text.append([f" {SCAN_MARKS[scanned]}", ""])
-        elif scanned:
-            text += [[f" {scanned}", "dim"], [MACHINE_GLASS, "dim"]]
+        scanned = self.scan_mark(note)
+        text += self.turn_text(note, styles)
         if waits := self.wait_mark(note):
             text.append([f" {waits}", ""])
         if decides and scanned != "decide":
@@ -3449,24 +3577,25 @@ class NotesScreen(Screen):
                                 _bold("Picking this line puts it away." if back else
                                       "Picking this line marks them read; picking one below selects its item and dims it."),
                                 f"… {more} more." if more > 0 else "")}]
-        marks = {"items": (" ⏳ ", styles.get("waiting", "")), "decides": (" ❓ ", styles.get("ready", "")),
+        marks = {"decides": (" ❓ ", styles.get("ready", "")),  # items: turn_row (work/189)
                  "done": (" ✓ ", styles.get("done", "")), "dead": (" 🤍 ", ""), "stuck": (" ⚠ ", styles.get("waiting", ""))}
-        relpaths = {note.relpath for note in self.notes}
+        notes = {note.relpath: note for note in self.notes}
         for n, (kind, path, text, id) in enumerate(rows[:cut]):
             shown = text if kind != "decides" or len(text) <= DECIDE_CUT else text[:DECIDE_CUT - 1] + "…"
             if kind == "done" and not shown:
                 shown = "done"
-            mark, style = marks[kind]
             line_id = f"{REPLICA_ROW}{n}"
-            if path in relpaths:
+            if path in notes:
                 self.replica_items[line_id] = path
             key = f"{kind}:{path}" + (f":{text}" if kind == "decides" else "")
             if not back:
                 self._shown(id, key)
             self.replica_keys[line_id] = (id, key)
             picked = (id, key) in self.replica_picked
-            lines.append({"id": line_id, "text": [[mark, "dim" if picked else style], [f"{_replica_name(path)} ", "dim"],
-                                                  [shown, "dim" if picked else ""]],
+            lead, end = self.turn_row(notes.get(path), picked, styles) if kind == "items" else \
+                ([[marks[kind][0], "dim" if picked else marks[kind][1]]], [])
+            lines.append({"id": line_id, "text": [*lead, [f"{_replica_name(path)} ", "dim"],
+                                                  [shown, "dim" if picked else ""], *end],
                           "help": _help([[f"From replica's report {id}: ", ""], [path, "bold"], [".", ""]],
                                         "Picking this line selects it; the heading marks the reports read.", text)})
         return lines
@@ -3528,14 +3657,14 @@ class NotesScreen(Screen):
                                    ["reset ", "dim"], [text, "dim" if picked else ""]],
                           "help": _help(help, f"From replica's digest {digest['id']}; picking this line dims it, "
                                         "and the heading marks the digest read.")})  # the how first (replica 036)
-        relpaths = {note.relpath for note in self.notes}
-        style = {"close": styles.get("done", ""), "pierre": styles.get("waiting", "")}
+        notes = {note.relpath: note for note in self.notes}
+        style = {"close": styles.get("done", "")}
         for n, entry in enumerate(shown):
             if (found := _replica_entry(entry)) is None:
                 continue
             path, text = found
             line_id = f"{DIGEST_ROW}{n}"
-            if path in relpaths:
+            if path in notes:
                 self.replica_items[line_id] = path
             key = (f"next:{path.split('/')[0]}" if entry["list"] == "next" else
                    entry["id"] if isinstance(entry.get("id"), str) else f"{digest['id']}:{entry['list']}:{path}")
@@ -3543,8 +3672,10 @@ class NotesScreen(Screen):
                 self._shown(digest["id"], key)
             self.replica_keys[line_id] = (digest["id"], key)
             picked = (digest["id"], key) in self.replica_picked
-            lines.append({"id": line_id, "text": [[DIGEST_LISTS[entry["list"]], "dim" if picked else style.get(entry["list"], "")],
-                                                  [f"{_replica_name(path)} ", "dim"], [text, "dim" if picked else ""]],
+            lead, end = self.turn_row(notes.get(path), picked, styles) if entry["list"] == "pierre" else \
+                ([[DIGEST_LISTS[entry["list"]], "dim" if picked else style.get(entry["list"], "")]], [])
+            lines.append({"id": line_id, "text": [*lead, [f"{_replica_name(path)} ", "dim"],
+                                                  [text, "dim" if picked else ""], *end],
                           "help": _help([[f"From replica's digest {digest['id']}, {entry['list']}: ", ""], [path, "bold"],
                                          [".", ""]], "Picking this line selects it; the heading marks the digest read.",
                                         text)})
@@ -4490,10 +4621,9 @@ class NotesScreen(Screen):
         self.keep_session()
 
     def keep_session(self) -> None:
-        """Write what this hill-ops instance worked on, its ticks and its
-        zoom, when they changed (_write_session)."""
-        session = {"recent": self.recent_projects, "zoom_on": self.zoom_on, "ticks": self.ticks,
-                   "open": self.zoom_open}
+        """Write what this hill-ops instance worked on and its zoom, when
+        they changed (_write_session); the ticks are written by change_ticks."""
+        session = {"recent": self.recent_projects, "zoom_on": self.zoom_on, "open": self.zoom_open}
         if session != self.session:
             self.session = session
             _write_session(session)
@@ -4763,8 +4893,8 @@ class NotesScreen(Screen):
             self.action_toggle_map()
         zoom = self.zoom
         if zoom is None:
-            if not self.ticks:
-                self.ticks = zoom_groups(self.recent_projects, self.projects, self.pref(("notes", "zoom_on"), 3))
+            count = self.pref(("notes", "zoom_on"), 3)
+            self.change_ticks(lambda ticks: ticks or zoom_groups(self.recent_projects, self.projects, count))
             if not self.ticks and not self._session_projects():
                 self.notify("Zoomed on nothing yet: tick a project (t), or start a session on one")
             self.zoom_on = True
@@ -4798,8 +4928,8 @@ class NotesScreen(Screen):
             self.notify(f"No project “{project}” to tick" if project else "No project under the cursor to tick",
                         severity="warning")
             return
-        before = {p for group in self.ticks for p in group}
-        self.ticks = tick_groups(self.ticks, project, self.projects)
+        before = {p for group in self.change_ticks(lambda ticks: tick_groups(ticks, project, self.projects))
+                  for p in group}
         after = {p for group in self.ticks for p in group}
         collapsed = (self.collapsed - ({project} & after - before)) | (before - after)
         if collapsed != self.collapsed:
@@ -4814,9 +4944,8 @@ class NotesScreen(Screen):
     def rezoom(self) -> None:
         """Tick the last projects selected in again, as many as List → Zoom
         on says now, in place of those ticked."""
-        if self.ticks:
-            self.ticks = zoom_groups(self.recent_projects, self.projects, self.pref(("notes", "zoom_on"), 3))
-            self.keep_session()
+        count = self.pref(("notes", "zoom_on"), 3)
+        self.change_ticks(lambda ticks: ticks and zoom_groups(self.recent_projects, self.projects, count))
         self.rebuild()
 
     def rebuild(self, select: str | None = None) -> None:

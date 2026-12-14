@@ -83,7 +83,7 @@ requires-dist = [{ name = "pyyaml", specifier = ">=6" }]
 
 [[package]]
 name = "hill-ops"
-version = "0.1.5"
+version = "0.1.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "acp-client" },
@@ -92,9 +92,9 @@ dependencies = [
     { name = "settings-panel" },
     { name = "textual" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f9/1d/27051e1e81dc4900ee665de97f9daac277a7c7bd6b41868f9bb675104aa9/hill_ops-0.1.5.tar.gz", hash = "sha256:e8a945256cf4da81a34c2bc09f9b5557b7b26c2f7d82d58f57a34c3508b37b07", size = 94390, upload-time = "2026-12-07T05:17:17.48Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ef/5e/9fee18a348a81b3e1eae44369d930ed8d9af0ff1df006b129a8e32d28c0b/hill_ops-0.1.6.tar.gz", hash = "sha256:fdd8214ce1fa990c68ce96b82967701f6f24f4d480c6a7dccf822ca09795e85e", size = 94904, upload-time = "2026-12-14T05:20:47.214Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b4/07/6d2fd9c1b138798a03a7021e2252d4aaaaaba36f11a5cbe44e271920d739/hill_ops-0.1.5-py3-none-any.whl", hash = "sha256:f79e0280400b232509911fc0fc889173b79c3e01cdd493e74610faa91e04b6d0", size = 103930, upload-time = "2026-12-07T05:17:14.033Z" },
+    { url = "https://files.pythonhosted.org/packages/49/d8/f64e67749db437b67d59c81e468b567c43cdd470efdf4e197bdea76a0bcd/hill_ops-0.1.6-py3-none-any.whl", hash = "sha256:325868515dbcf1e8573d7e043653054adf0a74cb00f9613cab58657c512095d2", size = 104507, upload-time = "2026-12-14T05:20:45.799Z" },
 ]
 
 [[package]]

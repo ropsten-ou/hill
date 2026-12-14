@@ -2127,8 +2127,9 @@ def test_z_zooms_on_the_last_projects_in_either_style(env, monkeypatch):
                                  "beta/", "projects/", "Projects", "Root"]
     assert "zoomed" not in result["header"]
     assert top_level(drive("z", place=True)) == everything
-    # A new hill-ops instance starts where the last one was, but has worked
-    # on nothing yet: z zooms on nothing, not even where it starts, until a
+    # A new hill-ops instance starts where the last one was, with the
+    # machine's ticks (work/188), but has worked on nothing yet: with
+    # nothing ticked, z zooms on nothing, not even where it starts, until a
     # note is selected in a project and z, off then on, ticks it.
     other = env.root / "other-instance"
     other.mkdir()
@@ -2136,7 +2137,10 @@ def test_z_zooms_on_the_last_projects_in_either_style(env, monkeypatch):
     monkeypatch.setenv("HILL_RUN", str(env.root / "other-run"))
     # The other instance's projects stay in its own folder.
     (hill.app.state_home() / hill.app.PLACE).write_text(json.dumps({"select": "beta/beta.md", "map": None}))
-    assert top_level(drive("z", place=True)) == everything
+    result = drive("z", place=True)
+    assert top_level(result)[:4] == ["alpha/", "zinc-desk/", "zinc-mcp/", hill.app.ZOOM_SEPARATOR]
+    (hill.app.state_home() / hill.app.TICKS_FILE).write_text("[]")
+    assert top_level(drive("z", "z", place=True)) == everything
     result = drive(lambda app: app.select_item("alpha/alpha.md"), "z", "z", place=True)
     assert top_level(result) == ["alpha/", hill.app.ZOOM_SEPARATOR, "beta/", "projects/", "zinc-desk/",
                                  "zinc-mcp/", "Projects", "Root"]
@@ -2214,12 +2218,13 @@ def test_the_zoom_lasts_as_long_as_the_instance(env, monkeypatch):
     hill("other", "run-3")
     assert "zoomed" not in drive(place=True)["header"]
     # A hill-ops that kept it in its session folder, before 2026-10-08,
-    # keeps it too, until the instance has its own.
+    # keeps it too, until the instance has its own; its ticks are the
+    # machine's since 2026-12-07 (work/188), none here.
     (env.root / "run-4").mkdir()
     (env.root / "run-4" / "palace-session.json").write_text(json.dumps({"recent": ["gamma"], "zoom": [["gamma"]]}))
     hill("old", "run-4")
     result = drive(place=True)
-    assert "zoomed on 1" in result["header"] and "gamma/" in top_level(result)
+    assert "zoomed on 0" in result["header"]
 
 
 def test_t_and_a_click_tick_projects_in_and_out_of_the_zoom(env, strip, monkeypatch):
@@ -2272,9 +2277,9 @@ def test_t_and_a_click_tick_projects_in_and_out_of_the_zoom(env, strip, monkeypa
     # t on alpha ticks it out: it goes below the line, in the list and the Overview.
     assert unticked[0][:4] == [f"{TICKED} gamma/", f"{TICKED} zinc-desk/", f"{TICKED} zinc-mcp/", sep]
     assert unticked[0][4] == f"{UNTICKED} alpha/" and unticked[1][4:6] == [{"separator": True, "label": "other projects"}, "alpha"]
-    # The ticks last as long as the instance, as the zoom does, and moving never ticks.
-    session = json.loads((instance / "palace-session.json").read_text())
-    assert session["ticks"] == [["gamma"], ["zinc-mcp", "zinc-desk"]]
+    # The ticks are the machine's (work/188), and moving never ticks.
+    assert json.loads((hill.app.state_home() / hill.app.TICKS_FILE).read_text()) == [["gamma"], ["zinc-mcp", "zinc-desk"]]
+    assert "ticks" not in json.loads((instance / "palace-session.json").read_text())
     # Zoomed on only the ticked: ticking one out hides it at once; the last
     # one out leaves the zoom on, empty, until z shows the whole list; z
     # again ticks the last project.
@@ -2290,6 +2295,78 @@ def test_t_and_a_click_tick_projects_in_and_out_of_the_zoom(env, strip, monkeypa
     assert off[0] == [f"{UNTICKED} alpha/", f"{UNTICKED} beta/", f"{UNTICKED} gamma/", f"{UNTICKED} projects/",
                       f"{UNTICKED} zinc-desk/", f"{UNTICKED} zinc-mcp/", "Projects", "Root"]
     assert again[0] == [f"{TICKED} zinc-desk/", f"{TICKED} zinc-mcp/", "Projects", "Root"]
+
+
+def _machine_ticks(env, monkeypatch, instance_ticks=None):
+    """alpha, beta and gamma to tick, in a hill-ops instance whose session
+    holds `instance_ticks`, as before work/188; the machine's ticks file."""
+    vault = env.root / "vault"
+    for project in ("alpha", "beta", "gamma"):
+        (vault / project).mkdir()
+        (vault / project / f"{project}.md").write_text(f"# {project}\n")
+    instance = env.root / "instance"
+    instance.mkdir()
+    monkeypatch.setenv("HILL_INSTANCE", str(instance))
+    if instance_ticks is not None:
+        (instance / "palace-session.json").write_text(json.dumps({"recent": [], "ticks": instance_ticks}))
+    return hill.app.state_home() / "ticks.json"
+
+
+def _ticked(seen):
+    def look(app):
+        tree = app.get_screen_notes().query_one("#notes", NotesTree)
+        seen.append([node.data.path for node in tree.root.children if isinstance(node.data, hill.app.Folder)
+                     and str(node.label).startswith(TICKED)])
+    return look
+
+
+def test_the_first_start_without_the_machines_ticks_takes_its_instances(env, monkeypatch):
+    """work/188: ticks were kept in each hill-ops instance until 2026-12-07;
+    the first palace to start without the machine's file writes its
+    instance's ticks there at once, and later ones read the file, not theirs."""
+    ticks = _machine_ticks(env, monkeypatch, [["beta"]])
+    seen = []
+    drive(_ticked(seen))
+    assert seen == [["beta"]] and json.loads(ticks.read_text()) == [["beta"]]
+    (env.root / "instance" / "palace-session.json").write_text(json.dumps({"ticks": [["gamma"]]}))
+    drive(_ticked(seen))
+    assert seen[1] == ["beta"]
+
+
+def test_a_start_in_an_instance_with_no_ticks_leaves_the_seed_to_one_with_some(env, monkeypatch):
+    """work/188: a palace started in an empty instance, while the running
+    one is on older code, writes no empty set over the ticks that one's
+    instance will seed at its restart."""
+    ticks = _machine_ticks(env, monkeypatch)
+    seen = []
+    drive(_ticked(seen))
+    assert not ticks.exists()
+    (env.root / "instance" / "palace-session.json").write_text(json.dumps({"ticks": [["beta"]]}))
+    drive(_ticked(seen))
+    assert seen == [[], ["beta"]] and json.loads(ticks.read_text()) == [["beta"]]
+
+
+def test_a_tick_goes_on_the_ticks_another_palace_wrote_since(env, monkeypatch):
+    """work/188: a palace beside this one ticked beta after this one read
+    the ticks, before its poll: t on gamma keeps beta."""
+    ticks = _machine_ticks(env, monkeypatch, [["alpha"]])
+    beside = lambda app: ticks.write_text(json.dumps([["alpha"], ["beta"]]))
+    drive(beside, lambda app: app.select_item("gamma/gamma.md"), "t")
+    assert json.loads(ticks.read_text()) == [["alpha"], ["beta"], ["gamma"]]
+
+
+def test_the_poll_shows_what_a_palace_beside_ticked(env, monkeypatch):
+    ticks = _machine_ticks(env, monkeypatch, [["alpha"]])
+    seen = []
+
+    async def beside(app, pilot):
+        ticks.write_text(json.dumps([["alpha"], ["gamma"]]))
+        app.get_screen_notes().poll()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+    drive(_ticked(seen), beside, _ticked(seen))
+    assert seen == [["alpha"], ["alpha", "gamma"]]
 
 
 def test_a_session_brings_its_project_into_the_zoom_while_it_runs(env, strip, monkeypatch):
@@ -2343,7 +2420,7 @@ def test_a_session_brings_its_project_into_the_zoom_while_it_runs(env, strip, mo
     assert unticked[0] == [f"{UNTICKED} zinc-desk/", f"{UNTICKED} zinc-mcp/", "Projects", "Root"]
     assert unticked[1][:2] == [{"separator": True, "label": "sessions"}, "zinc-mcp"] and unticked[2] == "zoomed on zinc-desk, zinc-mcp"
     # The session's project is never kept as a tick.
-    assert json.loads((instance / "palace-session.json").read_text())["ticks"] == []
+    assert json.loads((hill.app.state_home() / hill.app.TICKS_FILE).read_text()) == []
     # A session at work on an item dropped, which List → Hide done items
     # hides, still brings its project in.
     (vault / "gamma" / "work" / "001-wait.md").write_text("---\nstatus: dropped\n---\n")
@@ -5596,13 +5673,62 @@ def test_unread_reports_merge_newest_first_with_the_newest_why(env, strip, work_
     assert heading[0] == ":replica"
     assert heading[1].endswith(": 1 your turn · 1 Decide · 1 done · 1 🤍 · 1 ⚠ · 2 unread")
     assert [text for _, text in rows] == [
-        " ⏳ projects 001 reports.jsonl 2/1",
+        " □ projects 001 reports.jsonl 2/1",
         " 🤍 projects 002 w.service failed",
         " ✓ projects 003 done",
         " ⚠ garden fetch failed",
         " ❓ projects 002 Decide: which way?",
     ]  # nothing left or answered: that's what you just did
     assert [id for id, _ in rows] == [f"replica:{n}" for n in range(5)]
+
+
+def _turn_rows(env, work_scan, state_home):
+    """hill work/189: 001 is your turn, 002 ready for your go, 003 nobody's
+    now, and 009 an item palace can't read, each a report's `items` row and
+    a digest's `pierre` row."""
+    rows = [("001-ask", "its wait is over"), ("002-ready", "waits for your go"), ("003-done", "nobody's now")]
+    paths = [f"projects/work/{name}.md" for name, _ in rows] + ["garden/work/009-elsewhere.md"]
+    whys = [why for _, why in rows] + ["not in this vault"]
+    report = _report("r-20261114T110000Z", items=[{"path": path, "who": "pierre", "why": why}
+                                                   for path, why in zip(paths, whys)])
+    digest = _digest("r-20261114T120000Z-d", [{"list": "pierre", "path": path, "why": why}
+                                              for path, why in zip(paths, whys)])
+    work = _replica(env, work_scan, state_home, report, digest)
+    (work / "002-ready.md").write_text("---\nstatus: ready\n---\n")
+    work_scan.write_text(json.dumps({"items": [
+        {"path": "projects/work/001-ask.md", "due": True, "turn": {"who": "pierre", "why": "due"}},
+        {"path": "projects/work/002-ready.md", "due": True, "turn": {"who": "pierre", "why": "ready: waits for your go"}},
+        {"path": "projects/work/003-done.md", "due": False, "turn": {"who": "nobody", "why": "waits"}}]}))
+
+
+TURN_ROWS_SHOWN = [" □ projects 001 its wait is over due⏳", " ▶ projects 002 waits for your go go",
+                   " □ projects 003 nobody's now", "   garden 009 not in this vault"]
+
+
+def _overview_spans(strip, id):
+    lines = [p for m, p in strip.sent if m == "overview"][-1]["lines"]
+    return next(line["text"] for line in lines if line.get("id") == id)
+
+
+def test_a_replica_row_of_your_turn_marks_it_as_the_list_does(env, strip, work_scan, state_home, scripts):
+    """hill work/189: a report's your-turn row leads with the item's glyph, as
+    the Overview's item lines do, and ends with the mark the list draws for
+    it now, due⏳ or go in the list's style, or none once it's nobody's turn;
+    an item palace can't read gets neither."""
+    _turn_rows(env, work_scan, state_home)
+    drive()
+    assert [text for _, text in _replica_lines(strip)[1:]] == TURN_ROWS_SHOWN
+    item = next(line["text"] for line in [p for m, p in strip.sent if m == "overview"][-1]["lines"]
+                if not line.get("separator") and line["id"].endswith("001-ask.md"))
+    due = next(span for span in item if span[0] == " due")
+    assert [" due", due[1]] in [list(span) for span in _overview_spans(strip, "replica:0")]
+
+
+def test_a_digests_pierre_row_marks_your_turn_as_the_list_does(env, strip, work_scan, state_home, scripts):
+    """hill work/189: the digest's `pierre` rows, likewise."""
+    _turn_rows(env, work_scan, state_home)
+    drive()
+    assert [text for _, text in _digest_lines(strip)[1:]] == TURN_ROWS_SHOWN[:3]  # DIGEST_SHARE of the list
 
 
 def test_a_stuck_repo_the_syncs_lines_show_is_left_out(env, strip, work_scan, state_home, scripts):
@@ -5711,7 +5837,7 @@ def test_a_reports_text_naming_the_ids_is_no_id(env, strip, work_scan, state_hom
     drive()
     lines = _replica_lines(strip)
     assert lines[1:] == [
-        ("replica:0", " ⏳ projects 001 :replica replica:0"),
+        ("replica:0", " □ projects 001 :replica replica:0"),
         ("replica:1", " ❓ projects 002 Decide: is replica:1 a :replica?"),
     ]
     assert lines[0][0] == ":replica"
@@ -5764,7 +5890,7 @@ def test_the_newest_unread_digest_is_its_own_group_under_the_reports(env, strip,
         ("digest:1", " ◎ projects 003 Live check: read it"),
         ("digest:2", " ⏸ projects 001 no wait the scan can read"),
         ("digest:3", " ↘ projects 002 3 rounds changed nothing"),
-        ("digest:4", " ⏳ projects 002 an open Decide"),
+        ("digest:4", " □ projects 002 an open Decide"),
     ]  # handoff is counted, never a row: its items are in another list already
     help = [p for m, p in strip.sent if m == "overview"][-1]["lines"]
     help = next(_help_of(line) for line in help if line.get("id") == ":replica-digest")
@@ -5837,7 +5963,7 @@ def test_the_digest_draws_three_of_each_list(env, strip, work_scan, state_home, 
     assert digest[0][1].endswith(": close 13 · stalled 12 · diminishing 16 · pierre 33 · handoff 8 · next 10")
     assert [text for _, text in digest[1:]] == (
         [f" ◎ projects 001 hands {n}" for n in range(3)] + [f" ⏸ projects 001 stalled {n}" for n in range(3)]
-        + [f" ↘ projects 002 dim {n}" for n in range(3)] + [f" ⏳ projects 001 pierre {n}" for n in range(3)]
+        + [f" ↘ projects 002 dim {n}" for n in range(3)] + [f" □ projects 001 pierre {n}" for n in range(3)]
         + [f" → projects 002 step {n}" for n in range(8)])  # the → share stays 8
     assert [id for id, _ in digest[1:]] == [f"digest:{n}" for n in range(20)]
     heading = next(line for line in [p for m, p in strip.sent if m == "overview"][-1]["lines"]
@@ -5866,7 +5992,7 @@ def test_a_short_list_leaves_its_share_unused(env, strip, work_scan, state_home,
     _replica(env, work_scan, state_home, few)
     drive()
     assert [text for _, text in _digest_lines(strip)[1:]] == (
-        [" ⏸ projects 001 the one stalled"] + [f" ⏳ projects 002 pierre {n}" for n in range(3)])
+        [" ⏸ projects 001 the one stalled"] + [f" □ projects 002 pierre {n}" for n in range(3)])
     heading = next(line for line in [p for m, p in strip.sent if m == "overview"][-1]["lines"]
                    if line.get("id") == ":replica-digest")
     assert "… 8 more." in _help_of(heading)
@@ -5880,7 +6006,7 @@ def test_next_rows_have_their_own_share_past_the_lists(env, strip, work_scan, st
     drive()
     lines = _digest_lines(strip)
     assert len(lines) == 1 + 3 + 8
-    assert [text for _, text in lines[1:4]] == [f" ⏳ projects 001 line {n}" for n in range(3)]
+    assert [text for _, text in lines[1:4]] == [f" □ projects 001 line {n}" for n in range(3)]
     assert [text for _, text in lines[4:]] == [f" → projects 002 step {n}" for n in range(8)]
     assert [id for id, _ in lines[1:]] == [f"digest:{n}" for n in range(11)]
     assert lines[0][1].endswith(": pierre 11 · next 10")

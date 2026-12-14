@@ -165,8 +165,10 @@ def test_palace_starts_in_hill_with_its_preview_and_claude_beside_it_and_the_str
     prefs = tmp_path / "palace" / "settings.json"
     until(lambda: prefs.exists() and json.loads(prefs.read_text()) == {"notes": {"preview": False}}, "the setting saved")
     until(lambda: panes(3), "the preview's pane gone")
-    assert panes()[claude][:4] == (26, 0, 74, 19)  # Claude takes its place, over the panel, still grown
-    assert panes()[strip][:4] == (26, 20, 74, 10)
+    # Claude takes its place, over the panel, still grown: waited for, since a loaded runner once
+    # read Claude still where it was, the preview's pane already gone (work/187, CI's macOS).
+    until(lambda: panes()[claude][:4] == (26, 0, 74, 19) and panes()[strip][:4] == (26, 20, 74, 10),
+          "Claude in the preview's place, over the grown panel")
 
     terminal.resize(120, 40)
     until(lambda: panes()[strip][3] == 13, "the strip taking its share of the new height")

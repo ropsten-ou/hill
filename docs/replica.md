@@ -13,13 +13,21 @@ report is about the whole folder. palace reads them from
 sync makes, `reports-<machine>.jsonl`, as it reads the scan's file. A heading
 sums them up, *◆ replica 20:57: 2 your turn · 1 Decide · 1 done · 1 🤍 ·
 3 unread*, with the newest report's time. Under it, a line for each
-item that became your turn, with its why (*⏳ hill 126 reports.jsonl
-24/1*), each dead job (🤍), item done (✓), stuck repo (⚠) and new
+item that became your turn, with its why (*□ hill 126 reports.jsonl
+24/1 due⏳*), each dead job (🤍), item done (✓), stuck repo (⚠) and new
 Decide (❓, its line cut short, the whole of it in the line's help),
 across the unread reports, the newest first; an item named twice shows
 its newest why. What a report says you just did (items left, Decides
 answered) doesn't show, and nor does a stuck repo the sync's own lines
 show already. At most 8 lines; the heading's help counts the rest.
+
+A your-turn line, here or in the digest's `pierre` list, starts and ends
+as the list draws its item now, not as the report said (work item 189):
+its session's ★ and its status's glyph, then *due⏳* or *go* in ready's
+colour while it's your turn, a machine's dim *run⏳* once it's theirs, and
+no mark once it's nobody's. An item palace can't read gets neither. So
+the group and the list never say your turn differently, and the mark
+stays whichever program writes the report.
 
 Picking the heading marks every unread report read, and the group goes.
 Picking one of its lines selects its item, as any pick does, and the
@@ -52,7 +60,7 @@ yours (work item 131). A heading sums it up, *◇ digest 10:06: close 11 ·
 stalled 12 · diminishing 11 · pierre 36 · handoff 7*; its help names the
 commonest loop-contract shapes the handoff items lack. Under it, a line
 per item: could close (◎, a live check by hand before one to read),
-stalled (⏸), diminishing (↘), your turn (⏳), each with replica's why,
+stalled (⏸), diminishing (↘), your turn, each with replica's why,
 and, when the digest carries a `next` field, the first item per project
 (→), counted at the heading's end (*· next 12*). The handoff items are
 counted, not listed: each is in another list already. At most 3 lines

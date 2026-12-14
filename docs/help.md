@@ -87,7 +87,8 @@ picks among the zoomed projects only, which the Overview tells it. The preview
 shows the item, and `w` starts its session, where the work happens.
 Starting from there keeps a session to one work item. An answer or a tip may offer a setting to change, a command to run (such
 as `:work palace 020`) or a part of the help to open, which Ret takes. The panel stays open while you work in
-palace, until Esc, and `,` or `Alt-c` takes you back to it. Claude also
-offers a tip on its own once a session, on the strip's line, and `Alt-c`
-shows it in the panel. In micro, `Alt-c` is still micro-claude's Claude,
+palace, until Esc, and `,` or `Alt-c` takes you back to it. With Hill →
+Claude's tips at `always`, Claude also offers a tip on its own once a session,
+on the strip's line; at the default, `only when asked`, a tip comes only on
+`Alt-c`, which shows it in the panel. In micro, `Alt-c` is still micro-claude's Claude,
 about the file.

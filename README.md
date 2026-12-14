@@ -91,7 +91,8 @@ calendar and the preview are shown, and hill-ops's widths. So two running at
 once don't move each other's. `hill` takes up the last instance
 that isn't running, `hill --resume` picks one from a list, labelled with
 the last three projects you selected notes in, and `hill --new` starts a
-new one, from the last layout of any.
+new one, from the last layout of any. The ticks are the machine's, not
+the instance's: every palace on it shows the same ([zoom](docs/zoom.md)).
 
 palace shows the Markdown files in a folder. The first time it starts in
 a terminal it asks which, and keeps the answer as `folder` in its
@@ -192,7 +193,8 @@ palace didn't start:
 its named groups, and what the sync and scan scripts tell it:
 [docs/overview.md](docs/overview.md); replica's wake reports and digest
 there: [docs/replica.md](docs/replica.md). A go asked from outside the
-screen, by a file palace reads or `palace go`: [docs/goes-asked.md](docs/goes-asked.md). A repo stuck on sync an hour or
+screen, by a file palace reads or `palace go`: [docs/goes-asked.md](docs/goes-asked.md). The state
+files a script outside palace reads, to change with their reader: [docs/state-files.md](docs/state-files.md). A repo stuck on sync an hour or
 more, as a chip in palace's top line that a click merges and pushes:
 [docs/stuck.md](docs/stuck.md).
 
